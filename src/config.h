@@ -1,0 +1,136 @@
+#pragma once
+
+#include <windows.h>
+#include <string>
+
+namespace rec2 {
+
+struct DisplayConfig {
+    // "game" = leave the game's presentation alone (Phase 1 behaviour).
+    // "windowed" / "borderless" = force a window at Width x Height.
+    std::wstring mode = L"game";
+
+    // 0 = use the game's requested backbuffer size (or the monitor for borderless).
+    int width = 0;
+    int height = 0;
+
+    // "game" = render 4:3 and letterbox/pillarbox; "stretch" = fill the window.
+    std::wstring aspect = L"game";
+
+    bool vsync = true;
+    int  fpsCap = 0;              // 0 = uncapped
+    DWORD barsColor = 0x000000;   // 0x00RRGGBB
+
+    // One-shot backbuffer capture for automated verification (0 = off).
+    int captureFrame = 0;
+    std::wstring captureFile = L"recemoddar2_capture.bmp";
+
+    // The game's window class attaches a menu bar ("File"). In our window modes:
+    //   "hide" = detach it, "show" = leave it, "alt" = detach, show while Alt is held.
+    std::wstring menuBar = L"alt";
+
+    // Test aid: force an offscreen rebuild at this present index to exercise the
+    // recovery path.
+    int testRecreateAt = 0;
+
+    // Test aid: force a genuine device Reset at this present index, to exercise
+    // the default-pool release/rebuild path (TestRecreateAt only rebuilds the
+    // offscreen).
+    int testResetAt = 0;
+};
+
+struct FilteringConfig {
+    bool enable = false;
+    std::wstring mode2d = L"linear";  // point | linear (screen-space, XYZRHW)
+    std::wstring mode3d = L"aniso";   // point | linear | aniso (world-space)
+    // Texture-class overrides for world-space draws, using the asset path the
+    // loader saw. Empty = fall through to Mode3D.
+    std::wstring modeSprites = L"point";  // bmp/chr, bmp/en: character billboards
+    std::wstring modeItems   = L"point";  // bmp/item: item billboards
+    std::wstring modeMesh;                // xfile, xfile2: UV-wrapped models
+    int maxAnisotropy = 8;
+};
+
+struct PostProcessConfig {
+    bool enable = false;
+    std::wstring effect = L"grayscale";  // none | grayscale
+    float strength = 1.0f;               // 0..1 blend toward the effect
+};
+
+struct TexturesConfig {
+    // Load replacement textures from <exe>\<OverrideDir>\... at the loader seam.
+    bool enable = true;
+
+    // Folder (relative to the exe) that mirrors the game's asset paths.
+    std::wstring overrideDir = L"mods";
+
+    // Reject replacements larger than this on either axis (0 = no clamp).
+    // Modern D3D8 drivers report 2048-8192; 4096 is a safe default.
+    int maxSize = 4096;
+};
+
+struct ModelsConfig {
+    // Draw replacement .glb/.obj geometry in place of a loaded .x mesh. The
+    // original .x is always loaded unchanged, so collision/floor data still
+    // comes from it; only the DrawSubset call is intercepted.
+    bool enable = false;
+
+    // Folder (relative to the exe) mirroring the game's .x paths, e.g.
+    // mods\xfile\shop\shop_1st.glb replaces xfile/shop/shop_1st.x.
+    std::wstring overrideDir = L"mods";
+
+    // Subsets that the replacement does not provide: "skip" (draw nothing,
+    // a full replacement) or "original" (keep the retail subset).
+    std::wstring missingSubsets = L"skip";
+
+    // How a replacement part is matched to the retail DrawSubset index.
+    //   primitive = the part order (one retail subset per .x material-list
+    //               entry; this is the exporter's contract and the default)
+    //   material  = the glTF material index (only for assets whose subsets are
+    //               deduplicated per material; not what retail's loader does)
+    std::wstring indexMode = L"primitive";
+
+    // Draw replacement parts with backface culling disabled. Some converted
+    // assets contain single-sided planes (windows, decals) whose authored
+    // winding differs from the retail subset; enabling this keeps them visible.
+    bool twoSided = false;
+
+    // Log every Load3D and the first draw of each replacement.
+    bool debug = false;
+
+    // Optional runtime toggle (e.g. "f9"; F10 activates the window menu).
+    // Empty = no hotkey.
+    std::wstring toggleKey;
+};
+
+// Configuration read from recemmodar2.ini beside recettear.exe.
+struct Config {
+    // 0 = errors only, 1 = info/summary, 2 = every device call, 3 = verbose args.
+    int logLevel = 1;
+
+    // Rotating/limited file target for the log.
+    int logMaxMb = 32;
+    std::wstring logFile;
+
+    // Master switch for the device-vtable hooks. Off = pure pass-through proxy.
+    bool enableDeviceHooks = true;
+
+    DisplayConfig display;
+    FilteringConfig filtering;
+    PostProcessConfig postProcess;
+    TexturesConfig textures;
+    ModelsConfig models;
+};
+
+// Loads the ini once, deriving the exe directory. Safe to call from DllMain.
+void LoadConfig(HMODULE self);
+
+const Config& Cfg();
+
+// Directory containing recettear.exe, without a trailing separator.
+const std::wstring& ExeDir();
+
+// Full path to recettear.exe.
+const std::wstring& ExePath();
+
+} // namespace rec2

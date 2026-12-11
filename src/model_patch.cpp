@@ -1,0 +1,685 @@
+// Phase 4: static scene-mesh draw replacement.
+//
+// The retail loader (Load3D, 0x472836) parses a text .x into a single
+// ID3DXMesh with one DrawSubset per material. The scene draw loop
+// (0x455191) binds the material and texture for subset i, then calls
+// mesh->DrawSubset(i) through the mesh vtable slot at +0xC.
+//
+// We leave that loader and the collision/floor data derived from it alone.
+// Instead:
+//   * hook Load3D's entry, run the original untouched, and record
+//     mesh -> replacement geometry for the path just loaded;
+//   * patch the shared ID3DXMesh vtable's DrawSubset slot in place (all
+//     meshes share it), forwarding to the original for every mesh we do not
+//     replace;
+//   * when a replaced subset is drawn, upload our vertices/indices once and
+//     draw them with the material/texture the game just bound.
+//
+// The replacement is authored in the .x file's own coordinate space (the
+// glTF exporter bakes node transforms the same way the engine does), so the
+// retail world matrix, lighting and collision keep working unchanged.
+
+#include "model_patch.h"
+
+#include "config.h"
+#include "d3d8_min.h"
+#include "log.h"
+#include "model_loader.h"
+#include "proxy.h"
+#include "runtime_patch.h"
+
+#include <windows.h>
+
+#include <cstdint>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace rec2 {
+namespace model {
+
+namespace {
+
+constexpr uintptr_t kImageBase      = 0x400000;
+constexpr uintptr_t kLoad3DVa       = 0x472836;
+constexpr uintptr_t kLoad3DResume   = 0x47283F;  // after the 9-byte prologue
+constexpr uintptr_t kDeviceGlobalVa = 0x73DFCBC;
+
+constexpr uint32_t kFvf             = model::kVertexFvf;  // 0x152
+constexpr uint32_t kStride          = model::kVertexStride;
+
+constexpr int kMeshSlotGetFvf    = 6;   // vtable byte offset 0x18
+constexpr int kMeshSlotDrawSubset = 3;  // vtable byte offset 0x0C
+
+constexpr DWORD kD3dFmtIndex16 = 101;
+constexpr DWORD kD3dFmtIndex32 = 102;
+
+constexpr DWORD kUsageWriteOnly = 0x0008;
+constexpr DWORD kPoolManaged    = 1;
+
+uintptr_t Va(uintptr_t va) { return patch::Base() + (va - kImageBase); }
+
+using Load3DFn     = int (__cdecl*)(void* out, char* filename, int arg3);
+using DrawSubsetFn = HRESULT (__stdcall*)(void* self, DWORD attribId);
+using SetFvfFn     = HRESULT (WINAPI*)(void* self, DWORD fvf);
+using DrawUpFn     = HRESULT (WINAPI*)(void* self, DWORD primType, UINT minIndex,
+                                       UINT numVertices, UINT primitiveCount,
+                                       const void* indexData, DWORD indexFormat,
+                                       const void* vertexData, UINT stride);
+using CreateVbFn   = HRESULT (WINAPI*)(void* self, UINT length, DWORD usage,
+                                       DWORD fvf, DWORD pool, void** out);
+using CreateIbFn   = HRESULT (WINAPI*)(void* self, UINT length, DWORD usage,
+                                       DWORD format, DWORD pool, void** out);
+using LockFn       = HRESULT (WINAPI*)(void* self, UINT offset, UINT size,
+                                       void** data, DWORD flags);
+using UnlockFn     = HRESULT (WINAPI*)(void* self);
+using ReleaseFn    = ULONG (WINAPI*)(void* self);
+using SetStreamFn  = HRESULT (WINAPI*)(void* self, UINT stream, void* vb, UINT stride);
+using SetIndicesFn = HRESULT (WINAPI*)(void* self, void* ib, UINT baseVertex);
+using DrawIndexedFn = HRESULT (WINAPI*)(void* self, DWORD primType, UINT minIndex,
+                                        UINT numVertices, UINT startIndex,
+                                        UINT primitiveCount);
+using GetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD* value);
+using SetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD value);
+
+constexpr int kDevSlotCreateVertexBuffer = 23;
+constexpr int kDevSlotCreateIndexBuffer  = 24;
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+Load3DFn     g_load3d = nullptr;
+void*        g_load3dTarget = nullptr;
+void*        g_load3dResume = nullptr;
+
+DrawSubsetFn g_origDrawSubset = nullptr;
+std::unordered_set<void**> g_hookedVtables;
+
+struct GpuPart {
+    void* vb = nullptr;
+    void* ib = nullptr;
+    UINT indexCount = 0;
+    UINT vertexCount = 0;
+    bool index32 = true;
+    bool attempted = false;
+};
+
+struct Replacement {
+    std::wstring file;
+    model::Mesh mesh;
+    std::vector<GpuPart> gpu;   // parallel to mesh.parts
+    bool indexByPrimitive = false;
+    bool firstDrawLogged = false;
+    unsigned drawLogs = 0;
+};
+
+std::unordered_map<void*, std::shared_ptr<Replacement>> g_models;
+CRITICAL_SECTION g_cs;
+bool g_csInit = false;
+bool g_installed = false;
+bool g_drawEnabled = true;
+int  g_toggleVk = 0;
+bool g_toggleDown = false;
+uint64_t g_loads = 0;
+uint64_t g_replacedDraws = 0;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+std::wstring Lower(std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(std::towlower(c));
+    return s;
+}
+
+std::wstring AnsiToWide(const char* s) {
+    if (!s || !*s) return std::wstring();
+    const int n = MultiByteToWideChar(CP_ACP, 0, s, -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s, -1, &w[0], n);
+    return w;
+}
+
+bool FileExists(const std::wstring& path) {
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// <exe>\<overrideDir>\<x path with .x replaced by .glb/.gltf/.obj>
+bool FindOverride(const char* gamePath, std::wstring& found) {
+    found.clear();
+    if (!gamePath || !*gamePath) return false;
+
+    std::wstring rel = AnsiToWide(gamePath);
+    for (wchar_t& c : rel) if (c == L'/') c = L'\\';
+    while (!rel.empty() && (rel.front() == L'\\' || rel.front() == L'/')) {
+        rel.erase(rel.begin());
+    }
+
+    const std::wstring base =
+        ExeDir() + L"\\" + Cfg().models.overrideDir + L"\\" + rel;
+
+    const size_t dot = base.find_last_of(L'.');
+    const size_t slash = base.find_last_of(L"\\/");
+    std::wstring stem = base;
+    if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash)) {
+        stem = base.substr(0, dot);
+    }
+
+    for (const wchar_t* e : {L".glb", L".gltf", L".obj"}) {
+        const std::wstring candidate = stem + e;
+        if (FileExists(candidate)) {
+            found = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+void* GameDevice() {
+    void* device = Device();
+    if (device) return device;
+    return *reinterpret_cast<void**>(Va(kDeviceGlobalVa));
+}
+
+void ReleaseResource(void* resource) {
+    if (!resource) return;
+    void** vt = *reinterpret_cast<void***>(resource);
+    if (vt && vt[2]) reinterpret_cast<ReleaseFn>(vt[2])(resource);
+}
+
+// ---------------------------------------------------------------------------
+// Device buffers
+// ---------------------------------------------------------------------------
+
+// Creates a managed vertex buffer and index buffer for one part. Managed
+// resources survive Reset, so no device-loss bookkeeping is needed.
+bool EnsureGpuBuffers(void* device, Replacement& rep, size_t index) {
+    if (index >= rep.gpu.size() || index >= rep.mesh.parts.size()) return false;
+    GpuPart& gpu = rep.gpu[index];
+    if (gpu.attempted) return gpu.vb != nullptr && gpu.ib != nullptr;
+    gpu.attempted = true;
+
+    const Part& part = rep.mesh.parts[index];
+    if (part.vertices.empty() || part.indices.empty()) return false;
+
+    auto createVb = reinterpret_cast<CreateVbFn>(RealDeviceSlot(kDevSlotCreateVertexBuffer));
+    auto createIb = reinterpret_cast<CreateIbFn>(RealDeviceSlot(kDevSlotCreateIndexBuffer));
+    if (!createVb || !createIb) return false;
+
+    const UINT vbBytes = static_cast<UINT>(part.vertices.size() * kStride);
+    void* vb = nullptr;
+    if (FAILED(createVb(device, vbBytes, kUsageWriteOnly, kFvf, kPoolManaged, &vb)) || !vb) {
+        LogAt(0, "models: CreateVertexBuffer(%u) failed", vbBytes);
+        return false;
+    }
+
+    gpu.index32 = part.indices.size() > 0xFFFFu;
+    const DWORD indexFormat = gpu.index32 ? kD3dFmtIndex32 : kD3dFmtIndex16;
+    const UINT indexBytes = static_cast<UINT>(
+        part.indices.size() * (gpu.index32 ? sizeof(uint32_t) : sizeof(uint16_t)));
+
+    void* ib = nullptr;
+    if (FAILED(createIb(device, indexBytes, kUsageWriteOnly, indexFormat,
+                        kPoolManaged, &ib)) || !ib) {
+        LogAt(0, "models: CreateIndexBuffer(%u) failed", indexBytes);
+        ReleaseResource(vb);
+        return false;
+    }
+
+    void** vbVt = *reinterpret_cast<void***>(vb);
+    void** ibVt = *reinterpret_cast<void***>(ib);
+    auto vbLock = vbVt ? reinterpret_cast<LockFn>(vbVt[11]) : nullptr;
+    auto vbUnlock = vbVt ? reinterpret_cast<UnlockFn>(vbVt[12]) : nullptr;
+    auto ibLock = ibVt ? reinterpret_cast<LockFn>(ibVt[11]) : nullptr;
+    auto ibUnlock = ibVt ? reinterpret_cast<UnlockFn>(ibVt[12]) : nullptr;
+    if (!vbLock || !vbUnlock || !ibLock || !ibUnlock) {
+        ReleaseResource(vb);
+        ReleaseResource(ib);
+        return false;
+    }
+
+    void* vbData = nullptr;
+    if (FAILED(vbLock(vb, 0, 0, &vbData, 0)) || !vbData) {
+        ReleaseResource(vb);
+        ReleaseResource(ib);
+        return false;
+    }
+    std::memcpy(vbData, part.vertices.data(), vbBytes);
+    vbUnlock(vb);
+
+    void* ibData = nullptr;
+    if (FAILED(ibLock(ib, 0, 0, &ibData, 0)) || !ibData) {
+        ReleaseResource(vb);
+        ReleaseResource(ib);
+        return false;
+    }
+    if (gpu.index32) {
+        std::memcpy(ibData, part.indices.data(),
+                    part.indices.size() * sizeof(uint32_t));
+    } else {
+        auto* dst = static_cast<uint16_t*>(ibData);
+        for (size_t i = 0; i < part.indices.size(); ++i) {
+            dst[i] = static_cast<uint16_t>(part.indices[i]);
+        }
+    }
+    ibUnlock(ib);
+
+    gpu.vb = vb;
+    gpu.ib = ib;
+    gpu.indexCount = static_cast<UINT>(part.indices.size());
+    gpu.vertexCount = static_cast<UINT>(part.vertices.size());
+    return true;
+}
+
+void DrawPart(void* device, GpuPart& gpu, const Part& part) {
+    auto setFvf = reinterpret_cast<SetFvfFn>(
+        RealDeviceSlot(d3d8::kSlotSetVertexShader));
+    auto setStream = reinterpret_cast<SetStreamFn>(
+        RealDeviceSlot(d3d8::kSlotSetStreamSource));
+    auto setIndices = reinterpret_cast<SetIndicesFn>(
+        RealDeviceSlot(d3d8::kSlotSetIndices));
+    auto drawIndexed = reinterpret_cast<DrawIndexedFn>(
+        RealDeviceSlot(d3d8::kSlotDrawIndexedPrimitive));
+    auto drawUp = reinterpret_cast<DrawUpFn>(
+        RealDeviceSlot(d3d8::kSlotDrawPrimitiveUP));
+
+    // Some converted assets contain single-sided planes (window panes, decals)
+    // whose authored winding is opposite to the retail subset. Optionally draw
+    // the replacement two-sided so they do not vanish.
+    auto getState = reinterpret_cast<GetStateFn>(
+        RealDeviceSlot(d3d8::kSlotGetRenderState));
+    auto setState = reinterpret_cast<SetStateFn>(
+        RealDeviceSlot(d3d8::kSlotSetRenderState));
+    DWORD prevCull = d3d8::kCullNone;
+    bool restoreCull = false;
+    if (Cfg().models.twoSided && getState && setState
+        && SUCCEEDED(getState(device, d3d8::kRsCullMode, &prevCull))
+        && prevCull != d3d8::kCullNone) {
+        if (SUCCEEDED(setState(device, d3d8::kRsCullMode, d3d8::kCullNone))) {
+            restoreCull = true;
+        }
+    }
+
+    if (setFvf) setFvf(device, kFvf);
+
+    if (gpu.vb && gpu.ib && setStream && setIndices && drawIndexed) {
+        setStream(device, 0, gpu.vb, kStride);
+        setIndices(device, gpu.ib, 0);
+        drawIndexed(device, d3d8::kPtTriangleList, 0, gpu.vertexCount,
+                    0, gpu.indexCount / 3);
+    } else if (drawUp) {
+        // Fallback: no managed buffers (creation failed). Stream-zero data is
+        // copied per draw but needs no lifetime management.
+        const DWORD indexFormat =
+            (part.indices.size() > 0xFFFFu) ? kD3dFmtIndex32 : kD3dFmtIndex16;
+        drawUp(device, d3d8::kPtTriangleList, 0,
+               static_cast<UINT>(part.vertices.size()),
+               static_cast<UINT>(part.indices.size() / 3),
+               part.indices.data(), indexFormat,
+               part.vertices.data(), kStride);
+    }
+
+    if (restoreCull) setState(device, d3d8::kRsCullMode, prevCull);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic: retail mesh bounds, to confirm a replacement shares its space.
+// ---------------------------------------------------------------------------
+
+// The retail mesh object layout (retail 1.108):
+//   +0x04 FVF, +0x24 device, +0x28 vertex buffer, +0x2C stride,
+//   +0x30 vertex count, +0x3C index buffer, +0x58 face count.
+// DrawSubset binds +0x28 with SetStreamSource and +0x3C with SetIndices, so
+// locking +0x28 directly is the same data the retail draw uses.
+bool RetailBounds(void* mesh, float outMin[3], float outMax[3], DWORD& count) {
+    if (!mesh) return false;
+
+    using GetNumFn = DWORD (__stdcall*)(void*);
+    using LockVbFn = HRESULT (__stdcall*)(void*, UINT, UINT, void**, DWORD);
+    using UnlockVbFn = HRESULT (__stdcall*)(void*);
+
+    void** vt = *reinterpret_cast<void***>(mesh);
+    if (!vt || !vt[5]) return false;
+    count = reinterpret_cast<GetNumFn>(vt[5])(mesh);
+    if (!count) return false;
+
+    auto* base = static_cast<char*>(mesh);
+    void* vb = *reinterpret_cast<void**>(base + 0x28);
+    const DWORD stride = *reinterpret_cast<DWORD*>(base + 0x2c);
+    if (!vb || stride < 12) return false;
+
+    void** vbVt = *reinterpret_cast<void***>(vb);
+    if (!vbVt || !vbVt[11] || !vbVt[12]) return false;
+
+    void* data = nullptr;
+    if (FAILED(reinterpret_cast<LockVbFn>(vbVt[11])(vb, 0, 0, &data, 0)) || !data) {
+        return false;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    const float* first = reinterpret_cast<const float*>(p);
+    outMin[0] = outMax[0] = first[0];
+    outMin[1] = outMax[1] = first[1];
+    outMin[2] = outMax[2] = first[2];
+    for (DWORD i = 1; i < count; ++i) {
+        const float* v = reinterpret_cast<const float*>(p + static_cast<size_t>(i) * stride);
+        for (int c = 0; c < 3; ++c) {
+            if (v[c] < outMin[c]) outMin[c] = v[c];
+            if (v[c] > outMax[c]) outMax[c] = v[c];
+        }
+    }
+    reinterpret_cast<UnlockVbFn>(vbVt[12])(vb);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// DrawSubset hook
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<Replacement> FindReplacement(void* mesh) {
+    if (!g_csInit) return nullptr;
+    EnterCriticalSection(&g_cs);
+    auto it = g_models.find(mesh);
+    std::shared_ptr<Replacement> rep =
+        (it != g_models.end()) ? it->second : nullptr;
+    LeaveCriticalSection(&g_cs);
+    return rep;
+}
+
+bool PartMatches(const Replacement& rep, const Part& part, size_t partIndex,
+                 DWORD attribId) {
+    if (rep.indexByPrimitive) {
+        return partIndex == static_cast<size_t>(attribId);
+    }
+    return part.materialIndex == attribId;
+}
+
+HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
+    if (!g_drawEnabled || !g_installed) {
+        return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
+    }
+
+    std::shared_ptr<Replacement> rep = FindReplacement(self);
+    if (!rep) {
+        return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
+    }
+
+    if (rep->drawLogs < 60 && Cfg().models.debug) {
+        ++rep->drawLogs;
+        LogAt(2, "models: DrawSubset(%u) on %ls (parts=%zu)",
+              static_cast<unsigned>(attribId), rep->file.c_str(),
+              rep->mesh.parts.size());
+    }
+
+    // Collect the replacement primitives that belong to this subset.
+    bool any = false;
+    for (size_t i = 0; i < rep->mesh.parts.size(); ++i) {
+        if (PartMatches(*rep, rep->mesh.parts[i], i, attribId)) {
+            any = true;
+            break;
+        }
+    }
+
+    void* device = GameDevice();
+    if (!any || !device) {
+        if (!any) {
+            // No geometry for this material. Either skip (full replacement) or
+            // draw the retail subset (partial replacement).
+            if (Lower(Cfg().models.missingSubsets) == L"original") {
+                return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
+            }
+            return S_OK;
+        }
+        return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
+    }
+
+    for (size_t i = 0; i < rep->mesh.parts.size(); ++i) {
+        const Part& part = rep->mesh.parts[i];
+        if (!PartMatches(*rep, part, i, attribId)) continue;
+        if (!EnsureGpuBuffers(device, *rep, i)) continue;
+        DrawPart(device, rep->gpu[i], part);
+        ++g_replacedDraws;
+    }
+
+    if (!rep->firstDrawLogged) {
+        rep->firstDrawLogged = true;
+        LogAt(1, "models: drawing replacement %ls (subset %u)",
+              rep->file.c_str(), static_cast<unsigned>(attribId));
+    }
+    return S_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Load3D hook
+// ---------------------------------------------------------------------------
+
+void EnsureVtableHooked(void* mesh) {
+    if (!mesh || !g_csInit) return;
+    void** vt = *reinterpret_cast<void***>(mesh);
+    if (!vt || !vt[kMeshSlotDrawSubset]) return;
+
+    EnterCriticalSection(&g_cs);
+    if (g_hookedVtables.insert(vt).second) {
+        g_origDrawSubset = reinterpret_cast<DrawSubsetFn>(vt[kMeshSlotDrawSubset]);
+        void* target = reinterpret_cast<void*>(&Hook_DrawSubset);
+        if (patch::Write(reinterpret_cast<uintptr_t>(&vt[kMeshSlotDrawSubset]),
+                         &target, sizeof(target))) {
+            LogAt(1, "models: DrawSubset hooked at vtable %p (orig %p)",
+                  static_cast<void*>(vt),
+                  reinterpret_cast<void*>(g_origDrawSubset));
+        } else {
+            LogAt(0, "models: could not hook DrawSubset at vtable %p",
+                  static_cast<void*>(vt));
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
+    const int result = g_load3d ? g_load3d(out, filename, arg3) : 0;
+    if (!result || !out) return result;
+    if (!Cfg().models.enable || !g_drawEnabled) return result;
+
+    void* mesh = *reinterpret_cast<void**>(out);
+    const uint32_t subsetCount = *reinterpret_cast<uint32_t*>(
+        static_cast<char*>(out) + 0x10);
+    if (!mesh) return result;
+
+    ++g_loads;
+    EnsureVtableHooked(mesh);
+
+    if (Cfg().models.debug) {
+        void** vt = *reinterpret_cast<void***>(mesh);
+        DWORD fvf = 0;
+        if (vt && vt[kMeshSlotGetFvf]) {
+            using GetFvfFn = DWORD (__stdcall*)(void*);
+            fvf = reinterpret_cast<GetFvfFn>(vt[kMeshSlotGetFvf])(mesh);
+        }
+        LogAt(2, "models: Load3D %s -> mesh %p, %u subsets, fvf 0x%08X",
+              filename ? filename : "?", mesh,
+              static_cast<unsigned>(subsetCount), static_cast<unsigned>(fvf));
+    }
+
+    std::wstring file;
+    if (!FindOverride(filename, file)) {
+        if (Cfg().models.debug) {
+            LogAt(2, "models: no override for %s", filename ? filename : "?");
+        }
+        return result;
+    }
+
+    model::Mesh loaded;
+    std::string error;
+    if (!model::Load(file, loaded, error)) {
+        LogAt(0, "models: cannot load %ls: %s", file.c_str(), error.c_str());
+        return result;
+    }
+
+    auto rep = std::make_shared<Replacement>();
+    rep->file = file;
+    rep->mesh = std::move(loaded);
+    rep->gpu.resize(rep->mesh.parts.size());
+    rep->indexByPrimitive = (Lower(Cfg().models.indexMode) == L"primitive");
+
+    EnterCriticalSection(&g_cs);
+    g_models[mesh] = rep;
+    LeaveCriticalSection(&g_cs);
+
+    LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets)",
+          filename ? filename : "?", file.c_str(), rep->mesh.parts.size(),
+          static_cast<unsigned>(subsetCount));
+
+    if (Cfg().models.debug && rep->mesh.boundsValid) {
+        float rmin[3] = {0, 0, 0}, rmax[3] = {0, 0, 0};
+        DWORD retailVerts = 0;
+        if (RetailBounds(mesh, rmin, rmax, retailVerts)) {
+            LogAt(2, "models: retail bounds (%.3f %.3f %.3f)-(%.3f %.3f %.3f), %u verts",
+                  rmin[0], rmin[1], rmin[2], rmax[0], rmax[1], rmax[2],
+                  static_cast<unsigned>(retailVerts));
+            LogAt(2, "models: repl   bounds (%.3f %.3f %.3f)-(%.3f %.3f %.3f)",
+                  rep->mesh.boundsMin[0], rep->mesh.boundsMin[1], rep->mesh.boundsMin[2],
+                  rep->mesh.boundsMax[0], rep->mesh.boundsMax[1], rep->mesh.boundsMax[2]);
+        }
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Inline hook plumbing (mirrors texture_patch.cpp)
+// ---------------------------------------------------------------------------
+
+void EmitIndirectJmp(uint8_t* p, void** slot) {
+    p[0] = 0xFF;
+    p[1] = 0x25;
+    const uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));
+    std::memcpy(p + 2, &addr, 4);
+}
+
+bool InstallInline(uintptr_t runtimeVa, const uint8_t* prefix, size_t prefixLen,
+                   size_t stolenLen, void** targetSlot, void** resumeSlot,
+                   void** trampolineOut) {
+    if (!prefix || prefixLen > stolenLen) return false;
+
+    const uint8_t* original = reinterpret_cast<const uint8_t*>(runtimeVa);
+    if (std::memcmp(original, prefix, prefixLen) != 0) {
+        LogAt(0, "models: patch mismatch at 0x%08X",
+              static_cast<unsigned>(runtimeVa));
+        return false;
+    }
+
+    auto* code = static_cast<uint8_t*>(VirtualAlloc(
+        nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) {
+        LogAt(0, "models: VirtualAlloc(trampoline) failed: %lu", GetLastError());
+        return false;
+    }
+    std::memcpy(code, original, stolenLen);
+    EmitIndirectJmp(code + stolenLen, resumeSlot);
+
+    uint8_t replacement[16] = {};
+    EmitIndirectJmp(replacement, targetSlot);
+    for (size_t i = 6; i < stolenLen; ++i) replacement[i] = 0x90;
+
+    if (!patch::Write(runtimeVa, replacement, stolenLen)) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        return false;
+    }
+
+    *trampolineOut = code;
+    return true;
+}
+
+int KeyToVk(const std::wstring& key) {
+    if (key.empty()) return 0;
+    if (key[0] == L'f' && key.size() >= 2) {
+        const int n = static_cast<int>(std::wcstol(key.c_str() + 1, nullptr, 10));
+        if (n >= 1 && n <= 24) return VK_F1 + n - 1;
+        return 0;
+    }
+    if (key.size() == 1) {
+        const wchar_t c = key[0];
+        if (c >= L'a' && c <= L'z') return static_cast<int>(c - L'a') + 'A';
+        if (c >= L'0' && c <= L'9') return static_cast<int>(c);
+    }
+    return 0;
+}
+
+} // namespace
+
+bool Enabled() {
+    return g_installed && g_drawEnabled && Cfg().models.enable;
+}
+
+bool Install() {
+    if (g_installed) return true;
+    if (!Cfg().models.enable) {
+        LogAt(2, "models: disabled ([Models] Enable=0)");
+        return false;
+    }
+    if (!patch::KnownRetail()) {
+        LogAt(0, "models: not retail 1.108; model hooks disabled");
+        return false;
+    }
+
+    InitializeCriticalSection(&g_cs);
+    g_csInit = true;
+    g_toggleVk = KeyToVk(Cfg().models.toggleKey);
+
+    g_load3dTarget = reinterpret_cast<void*>(&Hook_Load3D);
+    g_load3dResume = reinterpret_cast<void*>(Va(kLoad3DResume));
+
+    static const uint8_t kLoad3DHead[9] =
+        {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x44, 0x02, 0x00, 0x00};
+
+    const bool ok = InstallInline(
+        Va(kLoad3DVa), kLoad3DHead, sizeof(kLoad3DHead), sizeof(kLoad3DHead),
+        &g_load3dTarget, &g_load3dResume,
+        reinterpret_cast<void**>(&g_load3d));
+
+    g_installed = ok;
+    if (ok) {
+        LogAt(1, "models: Load3D 0x%08X hooked (overrides from %ls\\%ls)",
+              static_cast<unsigned>(kLoad3DVa), ExeDir().c_str(),
+              Cfg().models.overrideDir.c_str());
+    } else {
+        LogAt(0, "models: Load3D hook install failed");
+    }
+    return g_installed;
+}
+
+void OnPresent() {
+    if (!g_installed) return;
+    if (!g_toggleVk) return;
+
+    const bool down = (GetAsyncKeyState(g_toggleVk) & 0x8000) != 0;
+    if (down && !g_toggleDown) {
+        g_drawEnabled = !g_drawEnabled;
+        LogAt(1, "models: replacements %s", g_drawEnabled ? "enabled" : "disabled");
+    }
+    g_toggleDown = down;
+}
+
+void Shutdown() {
+    if (g_csInit) {
+        EnterCriticalSection(&g_cs);
+        for (auto& entry : g_models) {
+            for (GpuPart& gpu : entry.second->gpu) {
+                ReleaseResource(gpu.vb);
+                ReleaseResource(gpu.ib);
+            }
+        }
+        g_models.clear();
+        LeaveCriticalSection(&g_cs);
+    }
+    g_installed = false;
+}
+
+} // namespace model
+} // namespace rec2

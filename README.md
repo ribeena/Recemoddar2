@@ -1,0 +1,342 @@
+# Recemoddar2 — Phases 1–4
+
+The v2 single-DLL replacement for the Recemoddar + FancyScreenPatch + dxwrapper
+stack. It ships as **`d3d8.dll`**, sits beside `recettear.exe`, loads the real
+system `d3d8.dll` by full path, and patches the live `IDirect3D8` /
+`IDirect3DDevice8` vtables in place.
+
+See [`../ROADMAP.md`](../ROADMAP.md) for the full plan. This folder covers Phase 1
+(**proxy + telemetry**), Phase 2 (**presentation**: window/resolution control, a
+4:3 offscreen render target with letterbox/pillarbox, filtering overrides, a
+post-process pixel shader), Phase 3 (**texture pipeline**: device-layer
+replacement textures without touching the engine image struct, green-colorkey
+parity with retail BMPs, and native ownership of the game's pause/echo render
+targets), and Phase 4 (**static scene meshes**: draw a `.glb`/`.obj` in place of
+a `.x` while the original `.x` stays loaded for collision and floor data).
+
+## Build
+
+Requires Visual Studio 2022 with the C++ x86 toolset.
+
+```bat
+build.bat Release
+```
+
+Output: `bin\Release\d3d8.dll`.
+
+## Install (Phase 1)
+
+1. Build the DLL.
+2. Copy `bin\Release\d3d8.dll` and `recemoddar2.ini` next to `recettear.exe`.
+3. Launch the game. A log is written to `recemoddar2.log` beside the exe.
+
+Do **not** keep the old dxwrapper / dgVoodoo `LoadCustomDllPath` setup in the
+same folder: this DLL replaces that layer. To isolate a problem, set
+`EnableDeviceHooks=0` in `recemoddar2.ini` and the DLL becomes a pure
+pass-through proxy.
+
+## What Phase 2 proves
+
+- **Window control:** `Mode=windowed|borderless|game` re-creates the device as a
+  windowed backbuffer of the requested size, corrects the client area, and
+  centres it. `Mode=game` is pure pass-through.
+- **4:3 presentation:** the game renders into an offscreen 4:3 target (e.g.
+  960×720 for a 1280×720 window), then the proxy blits it centred with
+  letterbox/pillarbox bars (`BarsColor`). `Aspect=stretch` scales it to fill the
+  whole backbuffer instead.
+- **Game-size globals:** `WriteGameSize` sets the engine's `width/height` at
+  `0x5CBC04/08`, so the UI layout and projection match the render target.
+- **Filtering:** per-draw `SetTextureStageState` overrides for stage 0, split by
+  FVF into 2D (`XYZRHW`) and 3D draws (`Mode2D`/`Mode3D` = `point|linear|aniso`,
+  `MaxAnisotropy`). 3D draws are further split by texture class from the asset
+  path: `ModeSprites` (character/customer billboards from `bmp/chr`, `bmp/en`),
+  `ModeItems` (`bmp/item` billboards) and `ModeMesh` (`xfile`/`xfile2` model
+  textures). A blank class follows `Mode3D`; screen-space draws always use
+  `Mode2D`. The class split is derived from `LoadImage`, so it requires
+  `[Textures] Enable=1`; with the loader hooks off, everything uses
+  `Mode2D`/`Mode3D`.
+- **Post-process:** a `ps_1_1` grayscale shader runs in the blit, with
+  `Effect=none|grayscale` and `Strength` (0 = off, 1 = full).
+- **Timing:** `VSync` (uses `D3DSWAPEFFECT_COPY_VSYNC`) and `FPSCap`.
+- **Capture:** `CaptureFrame` writes one BMP of the backbuffer for tests.
+- **Window menu:** the game's window class attaches a `File` menu bar that draws
+  across the top of a windowed/borderless presentation. `MenuBar=alt` detaches it
+  and re-attaches it only while Alt is held (`hide`/`show` also available).
+- **Device loss:** at frame start the proxy calls `TestCooperativeLevel` and, if
+  the device is resettable, `Reset`s it and rebuilds the offscreen. The game's
+  own render-target textures stay `RENDERTARGET`/`DEFAULT` because the dungeon
+  pause/echo effect really renders into them (downgrading them made the pause
+  screen black). A reset is therefore only safe when the game has released them
+  first, which its own device-loss path does (release at `0x474E7A`, `Reset`,
+  recreate at `0x472F5D`); our post-`Reset` hook then rebuilds the offscreen.
+  Forcing `TestResetAt` mid-session while those textures are alive is expected to
+  report a blocked `Reset` — that is a test-only limitation, not a device-loss
+  path. `Mode=windowed|borderless` also avoids the common fullscreen alt-tab loss.
+
+Verified in the Day 45 shop (real 3D, `indexed` draws flowing): 4:3 pillarbox,
+`Aspect=stretch` fill, grayscale in 3D, and filtering, **proven at the device
+layer** by the per-class first-draw log:
+
+| class | config | first draw |
+|---|---|---|
+| 2D (`XYZRHW`) | `point` | mag=1 min=1 mip=0 |
+| 3D other | `linear` | mag=2 min=2 mip=2 |
+| sprite (`bmp/chr`, `bmp/en`) | `point` | mag=1 min=1 mip=0 |
+| item (`bmp/item`) | `point` | mag=1 min=1 mip=0 |
+| mesh (`xfile`, `xfile2`) | `aniso` | mag=3 min=3 mip=2 aniso=8 |
+
+(The shop animates, so screenshot A/B is noisy; the logged constants are the
+reliable proof that each override reaches its draw path.) `Mode=game` presented
+1,200 frames in pass-through.
+
+## What Phase 3 proves
+
+Texture replacement at the **device layer**, with the engine's image struct
+untouched — which is the direct fix for Recemoddar's `OUT_OF_MEMORY` /
+heap-corruption failures.
+
+- **The seam:** `LoadImage` (`0x47193C`, cdecl) is inline-hooked with a 9-byte
+  prologue trampoline; the original still loads the retail texture exactly as
+  before. `Texture_ReleaseGroup` (`0x471905`) is hooked so our replacements are
+  freed at the same lifetime boundary. The struct
+  `{ IDirect3DTexture8*, width, height, group }` is **never written**.
+- **Substitution:** the retail texture pointer is mapped to our own MANAGED
+  `IDirect3DTexture8`; `SetTexture` (slot 61) rewrites its argument under a
+  critical section. Because `UI_UV_Layout` divides texel coords by the untouched
+  original `width/height`, a uniformly scaled replacement lines up with **no UV
+  scaling** (Recemoddar's `_2x`/`_4x` UV hack is unnecessary, and the struct
+  never grows, so the old memory blow-up cannot happen).
+- **Formats:** PNG/JPG/BMP via WIC, TGA (uncompressed + RLE), and DDS
+  (uncompressed 24/32-bit and DXT1/3/5). Mismatched dimensions/formats are fine;
+  the game keeps binding by the original pointer.
+- **Green colorkey:** retail asks D3DX for `ColorKey=0xFF00FF00` on `.bmp`
+  assets (`LoadImage` scans the first 256 bytes of the path for `.b`). Replacements
+  for those assets get the same rule: exact `(0,255,0)` pixels become alpha 0
+  after decode. DXT replacements cannot be keyed without a decode/re-encode, so
+  the log asks for an uncompressed file or a PNG with alpha instead.
+- **Lookup:** `mods\<asset path>` mirrors the retail tree. For
+  `bmp\item_win.tga` the order is `item_win_4x.{dds,png,tga,bmp}`,
+  `item_win_2x.*`, then `item_win.*` (same size, any format).
+- **Lifetime:** overrides are released in `Texture_ReleaseGroup`, plus a
+  present-time sweep for textures that leave the engine's slot table another way.
+- **Render targets (3b):** the game creates `RENDERTARGET` + `DEFAULT`-pool
+  textures (960×720, 1280×256) for the dungeon pause/echo effect. They are left
+  exactly as requested, and their `SetRenderTarget` binds pass through untouched,
+  so the effect renders into itself and is sampled correctly. Only binds of the
+  real back buffer are redirected to our offscreen; the viewport override is
+  skipped while one of the game's surfaces is bound. `Mode=game` stays exact
+  passthrough.
+
+Verified in the Day 45 shop: a 2× TGA override of `bmp\item_win.tga` and a DXT1
+override of `bmp\system.bmp` both bind (log + magenta pixel count), and a DDS
+override works. With the pause/echo render targets kept native, the pause menu
+(mode 9) renders its blurred scene backdrop and panels over the 4:3 offscreen
+instead of black, and the `item_win_2x.png` override is still visible inside it
+(magenta samples at capture). The menu key is Escape, which the game handles as
+a window message rather than DirectInput, so `dinput8inject` cannot replay it;
+pause tests are manual.
+
+## What Phase 4 proves
+
+Static scene meshes can be swapped for modern geometry without touching the
+engine's models, collision or floor data.
+
+- **The seam:** `Load3D` (`0x472836`, cdecl `int Load3D(Model* out, char* path,
+  int arg)`) is inline-hooked with its 9-byte prologue; the original runs
+  unchanged, so the game still gets its `.x` mesh and everything derived from it
+  (collision, camera bounds, floor height). Only the *draw* changes.
+- **The draw:** every retail mesh shares one `ID3DXMesh` vtable. The proxy patches
+  its `DrawSubset` slot (`+0xC`) in place once, and forwards for every mesh that
+  has no replacement. A replaced mesh draws its own geometry with the material,
+  texture and render state the game bound for that subset.
+- **Subset mapping:** retail builds one `DrawSubset` per `.x` material-list entry
+  (53 in the Day 45 shop, not 22 unique materials), and the exporter writes one
+  glTF primitive per entry in the same order. `[Models] IndexMode=primitive`
+  (default) maps part *i* to `DrawSubset(i)`; `material` is an escape hatch for
+  assets that really deduplicate per material.
+- **Coordinate space:** glTF is right-handed; retail's `.x` vertex buffer is
+  left-handed (and includes the scene's `Frame_World` z-flip). The loader negates
+  Z on positions and normals, which makes the replacement bounds match the
+  retail mesh exactly. Retail keeps the authored triangle winding even for
+  mirrored (negative-determinant) frames, so the loader does **not** reverse
+  indices; doing so culls the window, shelves and outside backdrop.
+- **Buffers:** managed vertex/index buffers (created through the real device
+  slots) survive `Reset`, with a `DrawIndexedPrimitiveUP` fallback if creation
+  fails. The FVF is `0x152` (XYZ, normal, one UV set, diffuse), stride 36.
+- **Partial assets:** subsets the replacement omits follow
+  `[Models] MissingSubsets=skip|original` (skip = full replacement, original =
+  draw the retail subset).
+- **Lookup:** `mods\xfile\shop\shop_2nd.x` is replaced by
+  `mods\xfile\shop\shop_2nd.glb`, `.gltf` or `.obj`, in that order.
+- **Debug:** `[Models] Debug=1` logs each `Load3D`, the mesh pointer, FVF, subset
+  count, and the retail vs replacement bounds so a mis-authored asset is obvious.
+  `TwoSided=1` disables culling for replacement draws (for assets whose winding
+  differs); `ToggleKey` toggles the feature at runtime.
+
+Verified in the Day 45 shop with `shop_2nd.glb` converted from the retail
+`shop_2nd.x`: the room, furniture, rug, window/outside view and door render in the
+same place as retail, the player and customers move and collide normally, and the
+replacement is only active while a replacement file exists. The window backdrop
+and floor/wall textures are engine-supplied and follow the game's own
+customisation/time-of-day swaps; because the replacement is drawn with whatever
+texture the game binds for that subset, Phase 3 overrides of those textures apply
+to the replacement too. Runtime `ToggleKey` hand-back to the original `.x` was
+also verified in the same scene.
+
+## What Phase 1 proves
+
+- The game's one `d3d8.dll` import can be proxied from the game folder.
+- The real DLL is loaded from `System32`/`SysWOW64` by absolute path.
+- `IDirect3D8::CreateDevice` is hooked, and the returned device vtable is
+  patched in place (26 slots).
+- Calls reach the original through arity-agnostic `pushad`/`popad`/`jmp`
+  thunks, so a wrong slot guess can only mislabel a log line.
+- The retail game itself runs through the proxy: 600+ frames presented, all
+  draws/textures/state changes flowing through the hooks, no crash.
+
+## Smoke test
+
+A 32-bit test creates a hidden window, a real D3D8 device, and issues
+`BeginScene`/`Clear`/`EndScene`/`Present` through the hooked vtable:
+
+```bat
+tests\build_smoketest.bat
+tests\smoketest.exe bin\Release\d3d8.dll
+```
+
+Expected: `CreateDevice -> hr=0x00000000`, then `device released`, exit code 0,
+and a log containing `device vtable patched: 25/25 thunks + Reset + CreateTexture`
+and a `Clear` line.
+
+## In-game test
+
+`tests/run_in_game.ps1` builds a **disposable clean copy** of the retail install and
+runs it with only this proxy installed:
+
+- hardlinks `bgm/`, `bin/`, `ef/`, `xfile/`, `xfile2/`, `manual/` (same volume, so no
+  multi-GB copy),
+- copies the small top-level files, including `recettear.exe`,
+- excludes `dxwrapper`, `dgVoodoo`, `ReShade`, SpecialK (`dinput8.dll`) and
+  `Recemoddar.dll`, so the run is not confounded,
+- installs `bin\Release\d3d8.dll` plus a `LogLevel=2` test ini,
+- launches the game, waits for the first frame summary, then stops it.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1
+# prepare only, launch yourself:
+powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -NoLaunch
+```
+
+### Driving menus without guessing
+
+The game reads DirectInput and ignores window messages, so the harness can use
+the `dinput8inject` proxy from `recettear-re` (a `dinput8.dll`). Two ways to send
+keys:
+
+- **Scripted:** `-KeyScript "5:2C;f300:50"` presses DIK `0x2C` at 5 s and at
+  present-frame 300 (`f` prefix = stable across machines).
+- **Record/replay (preferred for long routes):** `-Record path.txt` logs the real
+  scan-code edges you press (with millisecond timestamps) while you play; then
+  `-Replay path.txt` plays that exact timeline back. A recorded route to the Day 45
+  shop lives in `tests/replays/shop.txt` (`Z, Z, Right, Left`).
+
+```powershell
+# record a route by hand (keep the window focused; quit when done)
+powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
+  -Record tests\replays\shop.txt -Seconds 300
+# replay it and screenshot frame 1200
+powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
+  -CaptureFrame 1200 -Replay tests\replays\shop.txt
+```
+
+The default test folder is `D:\Modding\Recettear\v2test`; it is recreated on each run and
+can be deleted freely. The script refuses to run unless `recettear.exe` is exactly
+5,268,554 bytes (retail 1.108).
+
+Observed on retail 1.108 (title screen, 1024×768 fullscreen): `device vtable patched:
+25/25 thunks + Reset + CreateTexture`, then `frame 600: presents=600 draws=3600 up=3600 indexed=0 texSet=4200
+texMade=71`. The title screen uses only `DrawPrimitiveUP` (six per frame).
+
+## Texture overrides
+
+Put files under `<exe>\mods\` mirroring the game's asset paths:
+
+```
+mods\bmp\item_win_2x.png      # 2x the retail 1024x1024 item window
+mods\bmp\system_4x.dds        # 4x, DXT1/3/5 or uncompressed
+mods\bmp\shopmode.tga         # same size, any supported format
+```
+
+Supported: PNG/JPG/BMP (WIC), TGA (raw + RLE), DDS (DXT1/3/5, 24/32-bit
+uncompressed). The `_4x`/`_2x` suffix is a lookup preference, not a required
+scale factor — a replacement can be any size. Point `[Textures] OverrideDir` at a
+different folder, or set `Enable=0` to disable. For a test run, pass
+`-ModsDir <folder>` to `run_in_game.ps1`; it is copied into the clean install's
+`mods\`.
+
+## Configuration
+
+`recemoddar2.ini`:
+
+| Key | Meaning |
+|---|---|
+| `[General] LogLevel` | `0` errors, `1` info/summary, `2` every call, `3` verbose args |
+| `[General] LogFile` | log path (relative to the exe, or absolute) |
+| `[General] MaxLogMB` | stop writing past this size |
+| `[Proxy] EnableDeviceHooks` | `1` install hooks, `0` pure pass-through |
+| `[Display] Mode` | `game` (pass-through), `windowed`, `borderless` |
+| `[Display] Width`/`Height` | window/backbuffer size (`0` = game default) |
+| `[Display] Aspect` | `game` (4:3 pillarbox/letterbox), `stretch` (fill) |
+| `[Display] VSync` | `1` uses a vsynced swap effect |
+| `[Display] FPSCap` | `0` = uncapped, otherwise a frame-rate limit |
+| `[Display] BarsColor` | letterbox/pillarbox colour, `RRGGBB` |
+| `[Display] CaptureFrame` | write one backbuffer BMP at this present index (`0` = off) |
+| `[Display] CaptureFile` | capture path |
+| `[Display] MenuBar` | `alt` (hide, show while Alt held), `hide`, `show` |
+| `[Display] TestRecreateAt` | rebuild the offscreen at this present index (`0` = off) |
+| `[Display] TestResetAt` | force a device `Reset` at this present index (`0` = off); blocked while the game's pause/echo RTs are alive, so expect failure mid-screen |
+| `[Filtering] Enable` | `1` applies the per-draw filter overrides |
+| `[Filtering] Mode2D`/`Mode3D` | `point`, `linear`, `aniso` |
+| `[Filtering] ModeSprites` | filter for 3D character/customer billboards (`bmp/chr`, `bmp/en`); blank = `Mode3D` |
+| `[Filtering] ModeItems` | filter for 3D item billboards (`bmp/item`); blank = `Mode3D` |
+| `[Filtering] ModeMesh` | filter for UV-wrapped model textures (`xfile`, `xfile2`); blank = `Mode3D` |
+| `[Filtering] MaxAnisotropy` | max aniso level for `aniso` |
+| `[PostProcess] Enable` | `1` runs the blit shader |
+| `[PostProcess] Effect` | `none`, `grayscale` |
+| `[PostProcess] Strength` | `0`..`1` blend (0 = off) |
+| `[Textures] Enable` | `1` installs the `LoadImage`/release hooks |
+| `[Textures] OverrideDir` | folder (relative to the exe) mirroring asset paths, default `mods` |
+| `[Textures] MaxSize` | reject replacements larger than this on either axis (`0` = no clamp) |
+| `[Models] Enable` | `1` installs the `Load3D`/`DrawSubset` hooks |
+| `[Models] OverrideDir` | folder mirroring `.x` paths for `.glb`/`.gltf`/`.obj`, default `mods` |
+| `[Models] MissingSubsets` | `skip` (full replacement) or `original` (keep the retail subset) |
+| `[Models] IndexMode` | `primitive` (default, one subset per material-list entry) or `material` |
+| `[Models] TwoSided` | `1` disables culling for replacement draws |
+| `[Models] Debug` | `1` logs `Load3D`, mesh/FVF/subsets, and retail vs replacement bounds |
+| `[Models] ToggleKey` | optional runtime toggle, e.g. `f9` (F10 activates the window menu); empty = off |
+
+## Safety
+
+`runtime_patch.cpp` already verifies the running image is the retail 1.108
+build (5,268,554 bytes) before any patch is allowed. Phase 1 applies no exe
+patches; the helper (`Replace`/`Dword`/`Float`) checks expected bytes first so
+a future patch fails safe on the wrong game version.
+
+## Layout
+
+```
+src/config.*         ini + exe paths
+src/log.*            file/OutputDebugString logger
+src/proxy.*          real d3d8 loader, CreateDevice/Reset/CreateTexture hooks, vtable patch, exports
+src/device_hooks.*   per-slot dispatch, stats, readable logging
+src/presentation.*   window/mode, offscreen 4:3 RT, blit, filtering, post-process, capture
+src/texture_patch.*  LoadImage/ReleaseGroup hooks, image decoders, SetTexture substitution
+src/model_loader.*   .glb/.gltf/.obj parser, glTF node transforms, retail-space conversion
+src/model_patch.*    Load3D hook, mesh-vtable DrawSubset patch, managed VB/IB draw
+src/json_min.h       small JSON parser used by the glTF loader
+src/d3d8_min.h       minimal D3D8 types + shipped vtable slot indices
+src/runtime_patch.*  fail-safe byte patching + version check
+src/dllmain.cpp      DllMain + unhandled-exception logging
+Recemoddar2.def      d3d8.dll exports
+tests/               device smoke test + clean-copy in-game harness + recorded replays
+```

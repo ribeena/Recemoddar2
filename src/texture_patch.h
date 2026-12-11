@@ -1,0 +1,43 @@
+#pragma once
+
+#include <windows.h>
+
+namespace rec2 {
+namespace tex {
+
+// Installs the Phase 3 texture seam:
+//   * an inline hook on LoadImage (0x47193C), which is the game's only texture
+//     loader and ends in D3DXCreateTextureFromFileInMemoryEx, and
+//   * an inline hook on Texture_ReleaseGroup (0x471905), so our replacement
+//     textures are freed at the same lifetime boundary as the originals.
+//
+// Idempotent. Returns true if the hooks are live.
+bool Install();
+
+bool Enabled();
+
+// Pre-call hook for IDirect3DDevice8::SetTexture (slot 61). Rewrites the
+// texture argument to our replacement when the game binds an overridden image.
+void BeforeSetTexture(DWORD* frame);
+
+// Filtering class of the texture currently bound to stage 0, derived from the
+// asset path LoadImage saw. Used by the per-texture filter overrides.
+enum class FilterClass { Other, Character, Item, Mesh };
+FilterClass BoundFilterClass();
+
+// Called once per presented frame; drives the leak sweep.
+void OnPresent();
+
+struct Stats {
+    unsigned loaded = 0;    // LoadImage calls seen
+    unsigned matched = 0;   // LoadImage calls that found an override file
+    unsigned replaced = 0;  // overrides turned into a live D3D8 texture
+    unsigned failed = 0;    // override found but decode/create failed
+    unsigned released = 0;  // override textures freed with their group
+    unsigned swept = 0;     // override textures freed by the leak sweep
+};
+
+const Stats& GetStats();
+
+} // namespace tex
+} // namespace rec2
