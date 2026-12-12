@@ -107,6 +107,8 @@ int main(int argc, char** argv) {
 
     Check(a->cellW == 128 && a->cellH == 128, "cell size 128x128");
     Check(a->frontColumn == 1, "front_column 1");
+    Check(a->sheetW == 960 && a->sheetH == 480,
+          "atlas dims come from atlas_grid.size (960x480), not retail sheet_size");
     Check(a->frames.size() == 2, "two frames parsed");
 
     const rec2::sprite::Frame* f16 = nullptr;
@@ -166,7 +168,7 @@ int main(int argc, char** argv) {
         Check(ok, "real manifest parses");
         if (ok) {
             Check(real.frames.size() >= 40, "real manifest has many frames");
-            std::printf("  real: frames=%zu cell=%dx%d front=%d sheet=%dx%d\n",
+            std::printf("  real: frames=%zu cell=%dx%d front=%d atlas=%dx%d\n",
                         real.frames.size(), real.cellW, real.cellH,
                         real.frontColumn, real.sheetW, real.sheetH);
             auto it = real.frames.find(16);

@@ -44,8 +44,9 @@ struct Frame {
 
 // One character slot's atlas (chr00..chr67).
 struct Atlas {
-    // Sheet dimensions and cell size from the manifest header.  Used to decode
-    // part ids the way the retail emitter does (col/row in the tile grid).
+    // The atlas PNG dimensions and the frame cell size, from the manifest.
+    // `sheetW/sheetH` are the ATLAS PNG's pixels (atlas_grid.size), not the
+    // retail sheet (sheet_size) - the src rects live in atlas space.
     int sheetW = 0;
     int sheetH = 0;
     int cellW = 0;    // cell width  (128 for recette.idx)
