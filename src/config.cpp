@@ -126,6 +126,7 @@ void LoadConfig(HMODULE self) {
     // [Sprites]
     SpritesConfig& s = g_cfg.sprites;
     s.enable = readInt(L"Sprites", L"Enable", 0) != 0;
+    s.debug = readInt(L"Sprites", L"Debug", 0) != 0;
 }
 
 const Config& Cfg() { return g_cfg; }

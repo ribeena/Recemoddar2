@@ -125,6 +125,9 @@ struct SpritesConfig {
     // The atlas may contain appended frames (ids the retail .idx never
     // references), which formdata has no data for and would otherwise not draw.
     bool enable = false;
+
+    // Log which (slot, frame) the atlas override fires for.
+    bool debug = false;
 };
 
 // Configuration read from recemmodar2.ini beside recettear.exe.

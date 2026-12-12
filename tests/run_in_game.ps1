@@ -43,6 +43,7 @@ param(
     [int]$TwoSided = 0,
     [int]$UseEmbeddedTextures = 1,
     [int]$Sprites = 0,
+    [int]$SpritesDebug = 0,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
     [double]$Strength = 1.0,
@@ -52,6 +53,7 @@ param(
     [string]$Record = "",
     [string]$Replay = "",
     [string]$ModsDir = "",
+    [string]$SeedFiles = "",
     [switch]$Focus,
     [string]$Injector = "D:\Documents\New OpenCode Project\recettear-re\build\proxies\dinput8.dll",
     [switch]$NoLaunch
@@ -142,6 +144,20 @@ if ($ModsDir) {
     Write-Host "Mods copied to: $modsDest"
 }
 
+# Optional: copy a folder tree to <Dest> root (e.g. a loose idx/recette.idx,
+# which the .idx parser reads loose-file-first ahead of the archive).
+if ($SeedFiles) {
+    if (-not (Test-Path $SeedFiles)) { throw "Seed dir not found: $SeedFiles" }
+    Get-ChildItem -LiteralPath $SeedFiles -Recurse -File | ForEach-Object {
+        $rel = $_.FullName.Substring((Resolve-Path $SeedFiles).Path.Length).TrimStart('\')
+        $dst = Join-Path $Dest $rel
+        $dir = Split-Path -Parent $dst
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+    }
+    Write-Host "Seed files copied to: $Dest"
+}
+
 # Optional: the DirectInput injector from the RE project. Recettear ignores
 # window messages, so this is the only reliable way to drive menus from a
 # script. It is a dinput8.dll proxy that forces key state from a small file.
@@ -207,6 +223,7 @@ ToggleKey=$ModelToggle
 
 [Sprites]
 Enable=$Sprites
+Debug=$SpritesDebug
 
 [PostProcess]
 Enable=$PostProcess

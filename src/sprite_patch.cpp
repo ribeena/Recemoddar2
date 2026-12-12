@@ -116,7 +116,19 @@ int EntryDispatch(void* state, int slot) {
         if (atlas->frames.find(F) != atlas->frames.end()) {
             g_activeFrame = F;
             g_activeSlot = slot;
+            if (Cfg().sprites.debug) {
+                static unsigned long long n = 0;
+                if (n++ < 60) {
+                    LogAt(2, "sprites: chr%02d selects frame %d (atlas)", slot, F);
+                }
+            }
             return 1;
+        }
+    }
+    if (Cfg().sprites.debug) {
+        static unsigned long long n = 0;
+        if (n++ < 20) {
+            LogAt(2, "sprites: chr%02d selects frame %d (retail, no atlas)", slot, F);
         }
     }
     g_activeFrame = -1;
@@ -141,6 +153,16 @@ int SourceDispatch(int slot, int frame, int fragmentIndex, int start) {
     // The pixels come from the Phase 3 texture override: shipping
     // mods/bmp/chr/chrNN.png makes retail's chrNN.bmp bind resolve to the
     // atlas.  We only redirect the source UVs here; no texture work needed.
+
+    if (Cfg().sprites.debug) {
+        static unsigned long long n = 0;
+        if (n++ < 60) {
+            LogAt(2, "sprites: override source for chr%02d frame %d fragment %d "
+                  "(src %d,%d %dx%d, atlas %dx%d)",
+                  slot, frame, j, frag.src[0], frag.src[1], frag.src[2],
+                  frag.src[3], atlas->sheetW, atlas->sheetH);
+        }
+    }
 
     g_override.u0 = static_cast<float>(frag.src[0]);
     g_override.u1 = static_cast<float>(frag.src[0] + frag.src[2]);
