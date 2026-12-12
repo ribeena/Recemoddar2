@@ -965,10 +965,20 @@ bool LiveInSlotTable(void* texture) {
     return false;
 }
 
+// A Phase 3 override replaces the retail texture at bind time, so the device
+// holds ours while the slot entry still points at the original. Overrides are
+// released through g_map, so being a current value there is the liveness test.
+bool LiveOverrideTexture(void* texture) {
+    for (const auto& entry : g_map) {
+        if (entry.second.texture == texture) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool IsLiveTexture(void* texture) {
-    return texture && LiveInSlotTable(texture);
+    return texture && (LiveInSlotTable(texture) || LiveOverrideTexture(texture));
 }
 
 void OnPresent() {

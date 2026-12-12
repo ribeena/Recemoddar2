@@ -200,7 +200,8 @@ engine's models, collision or floor data.
 - **Lookup:** `mods\xfile\shop\shop_2nd.x` is replaced by
   `mods\xfile\shop\shop_2nd.glb`, `.gltf` or `.obj`, in that order.
 - **Debug:** `[Models] Debug=1` logs each `Load3D`, the mesh pointer, FVF, subset
-  count, and the retail vs replacement bounds so a mis-authored asset is obvious.
+  count, the retail vs replacement bounds, and — with `loader_test.exe <file.glb>`
+  — the per-part mapping including which image (packed, URI) each material uses.
   `TwoSided=1` disables culling for replacement draws (for assets whose winding
   differs); `ToggleKey` toggles the feature at runtime.
 
@@ -243,6 +244,16 @@ variants are loaded but never drawn there, so editing them has no visible
 effect at that level. Use `[Models] Debug=1` and look for `DrawSubset` lines for
 the model you are replacing; a replacement that never logs `drawing replacement`
 is simply not on screen.
+
+**Dungeon textures stay with the model.** The dungeon `.x` images are loaded
+outside the tracked texture registry, so nothing is "live" for a replaced
+subset to inherit — the converter-generated material names would otherwise fall
+back to whatever texture happened to be bound last (the single-texture symptom
+on a trimmed `uturikomi01.glb`). A converter name now keeps the live subset
+texture only while one is genuinely bound (shop floor/wallpaper, time-of-day
+backdrop) and otherwise draws the image the replacement ships — a Blender
+round-trip packs the original images, so a trimmed dungeon room keeps its own
+renga_kabe / renga_hasira / dun_kuro surfaces.
 
 A shop exported from Blender (Khronos glTF I/O) after editing the converted
 `.glb` renders the same room. **Start from a `.glb` produced by the current

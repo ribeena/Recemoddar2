@@ -20,6 +20,13 @@
 //     (`*flooring`, `*walls`) or subset (`*subsetN`), or for an image by file
 //     name, so added geometry can follow the player's customisation.
 //
+// A converter material name (`Material__*`) means "this is still the retail
+// surface", so it inherits the live subset texture while the game is supplying
+// one (shop wallpaper/flooring, time-of-day backdrop).  When it is not - the
+// dungeon .x images are loaded outside the tracked texture registry - a packed
+// or next-to-the-glb image from a Blender round-trip is drawn instead of
+// leaving whatever texture happened to be bound last.
+//
 // The replacement is authored in the .x file's own coordinate space (the
 // glTF exporter bakes node transforms the same way the engine does), so the
 // retail world matrix, lighting and collision keep working unchanged.
@@ -408,11 +415,16 @@ std::string MimeExtension(const std::string& mime) {
 
 // Resolve the material's own image, if it has one.  Packed GLB images are
 // decoded directly; external URIs are looked up next to the .glb first, then
-// among the textures the game currently has loaded (so naming a material
-// after a retail file reuses it without shipping a copy).
+// (for author-named materials) among the textures the game currently has
+// loaded, so naming a material after a retail file reuses it without shipping
+// a copy.  `reuseRetailNames` is off for converter names: those must either
+// use pixels the file actually ships or fall back to the live subset texture,
+// never silently bind an unrelated texture that shares a retail file name.
 void* ResolveMaterialTexture(void* mesh, Replacement& rep,
-                             const model::Material& mat) {
-    const std::string key = mat.name + "|" + std::to_string(mat.image);
+                             const model::Material& mat,
+                             bool reuseRetailNames) {
+    const std::string key = mat.name + "|" + std::to_string(mat.image)
+        + (reuseRetailNames ? "|named" : "|own");
     auto cached = rep.textureCache.find(key);
     if (cached != rep.textureCache.end()) return cached->second;
 
@@ -425,7 +437,9 @@ void* ResolveMaterialTexture(void* mesh, Replacement& rep,
             return CreateCachedImage(rep, key, img.data, ext);
         }
         if (!img.uri.empty()) {
-            if (void* shared = FindNamedTexture(mesh, img.uri)) return shared;
+            if (reuseRetailNames) {
+                if (void* shared = FindNamedTexture(mesh, img.uri)) return shared;
+            }
             const std::wstring path = JoinPath(rep.mesh.baseDir, img.uri);
             if (FileExists(path)) return CreateCachedFile(rep, key, path);
             const std::wstring plain =
@@ -438,7 +452,7 @@ void* ResolveMaterialTexture(void* mesh, Replacement& rep,
 
     // A material named after a texture file and with no image reference: reuse
     // a retail texture the game already loaded, if the file name matches.
-    if (LooksLikeImageName(mat.name)) {
+    if (reuseRetailNames && LooksLikeImageName(mat.name)) {
         if (void* shared = FindNamedTexture(mesh, mat.name)) return shared;
         const std::wstring path = JoinPath(rep.mesh.baseDir, mat.name);
         if (FileExists(path)) return CreateCachedFile(rep, key, path);
@@ -463,17 +477,26 @@ void* ResolveStarTexture(void* mesh, const std::string& name) {
 }
 
 // Texture a part should bind, or nullptr to inherit the game's current one.
+// `liveSubset` is the texture the game has bound for the subset being drawn,
+// or nullptr when it is not one the proxy tracks (e.g. a dungeon .x texture).
 void* ChoosePartTexture(void* mesh, Replacement& rep, const Part& part,
-                        bool extra) {
+                        bool extra, void* liveSubset) {
     if (part.materialIndex >= rep.mesh.materials.size()) return nullptr;
     const model::Material& mat = rep.mesh.materials[part.materialIndex];
     if (!mat.name.empty() && mat.name[0] == '*') {
         return ResolveStarTexture(mesh, mat.name);
     }
     if (extra || !IsGeneratedMaterialName(mat.name)) {
-        return ResolveMaterialTexture(mesh, rep, mat);
+        return ResolveMaterialTexture(mesh, rep, mat, /*reuseRetailNames=*/true);
     }
-    return nullptr;
+    // A converter name inherits the live subset texture while the game is
+    // actually binding one, which is what keeps the player's floor/wallpaper
+    // and the time-of-day exterior live.  If it is not live, use an image the
+    // replacement ships (a Blender round-trip packs the original images), so a
+    // trimmed dungeon model keeps its own textures instead of inheriting the
+    // last thing that happened to be bound.
+    if (liveSubset) return nullptr;
+    return ResolveMaterialTexture(mesh, rep, mat, /*reuseRetailNames=*/false);
 }
 
 void ReleaseResource(void* resource) {
@@ -771,6 +794,8 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
     // Remember the live texture for this retail subset before replacing the
     // draw; added geometry and `*role` materials resolve against it.
     RecordSubsetBinding(self, attribId);
+    void* liveSubset = FindSubsetTexture(
+        self, static_cast<int>(attribId));
 
     if (rep->drawLogs < 60 && Cfg().models.debug) {
         ++rep->drawLogs;
@@ -812,7 +837,8 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
         if (!PartMatches(*rep, part, i, attribId)) continue;
         if (!EnsureGpuBuffers(device, *rep, i)) continue;
         DrawPart(device, rep->gpu[i], part,
-                 ChoosePartTexture(self, *rep, part, /*extra=*/false));
+                 ChoosePartTexture(self, *rep, part, /*extra=*/false,
+                                   liveSubset));
         ++g_replacedDraws;
     }
 
@@ -825,7 +851,8 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
             if (!extra) continue;
             if (!EnsureGpuBuffers(device, *rep, i)) continue;
             DrawPart(device, rep->gpu[i], part,
-                     ChoosePartTexture(self, *rep, part, /*extra=*/true));
+                     ChoosePartTexture(self, *rep, part, /*extra=*/true,
+                                       liveSubset));
             ++g_replacedDraws;
         }
     }
@@ -991,17 +1018,35 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
             if (part.materialIndex < rep->mesh.materials.size()) {
                 material = rep->mesh.materials[part.materialIndex].name;
             }
+            std::string image;
+            if (part.materialIndex >= 0
+                && static_cast<size_t>(part.materialIndex) < rep->mesh.materials.size()
+                && rep->mesh.materials[static_cast<size_t>(part.materialIndex)].image >= 0) {
+                const int idx = rep->mesh.materials[
+                    static_cast<size_t>(part.materialIndex)].image;
+                if (static_cast<size_t>(idx) < rep->mesh.images.size()) {
+                    const model::Image& img = rep->mesh.images[static_cast<size_t>(idx)];
+                    image = !img.data.empty()
+                        ? std::string("image ") + img.name + " (packed)"
+                        : (img.uri.empty() ? "image (empty)" : "image " + img.uri);
+                }
+            }
             if (part.subsetIndex >= 0) {
-                LogAt(2, "models:   part %zu -> explicit subset %d, material \"%s\", %zu verts",
+                LogAt(2, "models:   part %zu -> explicit subset %d, material \"%s\"%s%s, %zu verts",
                       i, part.subsetIndex, material.c_str(),
+                      image.empty() ? "" : ", ", image.c_str(),
                       part.vertices.size());
             } else if (rep->indexByPrimitive) {
-                LogAt(2, "models:   part %zu -> subset %zu (positional), material \"%s\", %zu verts",
-                      i, i, material.c_str(), part.vertices.size());
+                LogAt(2, "models:   part %zu -> subset %zu (positional), material \"%s\"%s%s, %zu verts",
+                      i, i, material.c_str(),
+                      image.empty() ? "" : ", ", image.c_str(),
+                      part.vertices.size());
             } else {
-                LogAt(2, "models:   part %zu -> subset %zu (material index), material \"%s\", %zu verts",
+                LogAt(2, "models:   part %zu -> subset %zu (material index), material \"%s\"%s%s, %zu verts",
                       i, static_cast<size_t>(part.materialIndex),
-                      material.c_str(), part.vertices.size());
+                      material.c_str(),
+                      image.empty() ? "" : ", ", image.c_str(),
+                      part.vertices.size());
             }
         }
     }

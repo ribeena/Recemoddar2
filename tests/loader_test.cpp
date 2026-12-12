@@ -215,12 +215,31 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < limit; ++i) {
             const rec2::model::Part& part = mesh.parts[i];
             const char* material = "";
+            char image[160] = "image none";
             if (part.materialIndex < mesh.materials.size()) {
-                material = mesh.materials[part.materialIndex].name.c_str();
+                const rec2::model::Material& mat =
+                    mesh.materials[part.materialIndex];
+                material = mat.name.c_str();
+                if (mat.image >= 0 &&
+                    static_cast<size_t>(mat.image) < mesh.images.size()) {
+                    const rec2::model::Image& img =
+                        mesh.images[static_cast<size_t>(mat.image)];
+                    if (!img.data.empty()) {
+                        std::snprintf(image, sizeof(image),
+                                      "image %d packed %zu B", mat.image,
+                                      img.data.size());
+                    } else if (!img.uri.empty()) {
+                        std::snprintf(image, sizeof(image), "image %d uri %s",
+                                      mat.image, img.uri.c_str());
+                    } else {
+                        std::snprintf(image, sizeof(image), "image %d empty",
+                                      mat.image);
+                    }
+                }
             }
-            std::printf("  part %zu subset %d material \"%s\" verts %zu "
+            std::printf("  part %zu subset %d material \"%s\" %s verts %zu "
                         "indices %zu\n",
-                        i, part.subsetIndex, material,
+                        i, part.subsetIndex, material, image,
                         part.vertices.size(), part.indices.size());
         }
         return 0;
