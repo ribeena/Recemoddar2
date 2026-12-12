@@ -42,6 +42,15 @@ struct Frame {
     std::vector<Fragment> fragments;  // the packing, same shape as formdata
 };
 
+// A modder-supplied replacement for one frame's art: an image (e.g. a strip of
+// 96x96 cells) and which cell of it to use.  The frame keeps its retail
+// fragments (placement); only the pixels change, aligned bottom-centre on the
+// frame's composed rect.
+struct FrameOverride {
+    std::string image;   // file name, resolved next to the atlas
+    int cell = 0;        // 0-based cell index in the image strip
+};
+
 // One character slot's atlas (chr00..chr67).
 struct Atlas {
     // The atlas PNG dimensions (atlas_grid.size) - the src rects live in this
@@ -55,6 +64,7 @@ struct Atlas {
     int cellH = 0;
     int frontColumn = 0;
     std::map<int, Frame> frames;   // frame id -> composed frame
+    std::map<int, FrameOverride> overrides;  // frame id -> replacement art
     bool valid = false;
 };
 

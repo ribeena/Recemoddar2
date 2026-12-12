@@ -134,6 +134,20 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
         out.frames[id] = std::move(frame);
     }
 
+    // Optional per-frame art overrides, e.g.
+    //   "frame_overrides": { "40": {"image": "chr00_run_right.png", "cell": 0} }
+    // The frame keeps its retail fragments; only the pixels change.
+    if (const JsonValue* ov = root.find("frame_overrides");
+        ov && ov->type == JsonValue::Object) {
+        for (const auto& kv : ov->objectValue) {
+            const int id = std::atoi(kv.first.c_str());
+            FrameOverride fo;
+            fo.image = kv.second.string("image", "");
+            fo.cell = static_cast<int>(kv.second.num("cell", 0));
+            if (!fo.image.empty() && fo.cell >= 0) out.overrides[id] = fo;
+        }
+    }
+
     if (out.frames.empty()) {
         error = "manifest has no usable frames";
         return false;

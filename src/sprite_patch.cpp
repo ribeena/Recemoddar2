@@ -68,18 +68,80 @@ bool LoadAtlasPixels(int slot) {
                       ExeDir().c_str(), slot);
         if (!tex::DecodeImageFile(png, w, h, rgba)) return false;
     }
+
+    // Retail keys exact pure green to transparent on .bmp sheets
+    // (0xFF00FF00).  An atlas exported from the same art is often RGB with
+    // that green still opaque, so apply the same rule here.  Pixels that are
+    // already transparent (an RGBA export) are left alone.
+    for (size_t i = 0; i + 3 < rgba.size(); i += 4) {
+        if (rgba[i + 0] == 0 && rgba[i + 1] == 255 && rgba[i + 2] == 0) {
+            rgba[i + 3] = 0;
+        }
+    }
+
     g_atlasPixels[slot].w = w;
     g_atlasPixels[slot].h = h;
     g_atlasPixels[slot].rgba = std::move(rgba);
     return !g_atlasPixels[slot].rgba.empty();
 }
 
+// Decoded override images, keyed by file name (e.g. chr00_run_right.png).
+struct OverrideImage {
+    int w = 0, h = 0, cellW = 0, cellH = 0;
+    std::vector<uint8_t> rgba;
+    bool tried = false;
+};
+std::map<std::string, OverrideImage> g_overrideImages;
+
+OverrideImage& LoadOverrideImage(const std::string& name, int cellW, int cellH) {
+    auto it = g_overrideImages.find(name);
+    if (it != g_overrideImages.end()) return it->second;
+    OverrideImage& oi = g_overrideImages[name];
+    oi.tried = true;
+    oi.cellW = cellW;
+    oi.cellH = cellH;
+
+    std::wstring path = ExeDir() + L"\\overrides\\chr\\" + std::wstring(name.begin(), name.end());
+    if (!tex::DecodeImageFile(path, oi.w, oi.h, oi.rgba)) {
+        path = ExeDir() + L"\\mods\\bmp\\chr\\" + std::wstring(name.begin(), name.end());
+        if (!tex::DecodeImageFile(path, oi.w, oi.h, oi.rgba)) {
+            oi.rgba.clear();
+        }
+    }
+    return oi;
+}
+
+// Non-transparent bounding box of one cell of an override image.
+bool OverrideCellBbox(const OverrideImage& oi, int cell, int& x0, int& y0,
+                      int& x1, int& y1) {
+    if (oi.rgba.empty() || oi.cellW <= 0 || oi.cellH <= 0) return false;
+    const int cols = oi.w / oi.cellW;
+    if (cols <= 0) return false;
+    const int ox = (cell % cols) * oi.cellW;
+    const int oy = (cell / cols) * oi.cellH;
+    x0 = oi.cellW; y0 = oi.cellH; x1 = -1; y1 = -1;
+    for (int y = 0; y < oi.cellH; ++y) {
+        const int sy = oy + y;
+        if (sy >= oi.h) break;
+        for (int x = 0; x < oi.cellW; ++x) {
+            const int sx = ox + x;
+            if (sx >= oi.w) break;
+            const size_t i = (static_cast<size_t>(sy) * oi.w + sx) * 4;
+            if (oi.rgba[i + 3] == 0) continue;
+            if (x < x0) x0 = x;
+            if (y < y0) y0 = y;
+            if (x > x1) x1 = x;
+            if (y > y1) y1 = y;
+        }
+    }
+    return x1 >= 0;
+}
+
 // Build the full retail-order sheet for a slot: every frame's fragment j at
 // its manifest `tile` (tiles are disjoint across frames, so no frame can
-// overwrite another).  A fragment's pixels are read from its composed atlas
-// frame:
+// overwrite another).  Pixels come from the frame's override image when it has
+// one, else from its composed atlas rect:
 //   atlas_x = frame.atlas.x + (dst.x + xx - cell_offset.x)
-//   atlas_y = frame.atlas.y + (dst.y + yy - cell_offset.y)
 // (validated offline against the retail chr00.bmp: 0 mismatches for frames
 // 0/16/17 and the appended frame 32).
 void* BuildSlotSheet(int slot) {
@@ -98,30 +160,74 @@ void* BuildSlotSheet(int slot) {
 
     std::vector<uint8_t> sheet(static_cast<size_t>(sheetW) * sheetH * 4, 0);
     const AtlasPixels& px = g_atlasPixels[slot];
+    const int cellW = atlas->cellW > 0 ? atlas->cellW : 128;
+    const int cellH = atlas->cellH > 0 ? atlas->cellH : 128;
 
     size_t framesDrawn = 0;
     for (const auto& kv : atlas->frames) {
         const Frame& f = kv.second;
         const int ax0 = f.atlas[0], ay0 = f.atlas[1];
         const int cox = f.cellOffset[0], coy = f.cellOffset[1];
+
+        // Override art: align the cell's bbox bottom-centre on the composed
+        // rect's bottom-centre, then source pixels from the override.
+        const OverrideImage* oi = nullptr;
+        int ovX = 0, ovY = 0;
+        auto ov = atlas->overrides.find(kv.first);
+        if (ov != atlas->overrides.end()) {
+            OverrideImage& img = LoadOverrideImage(ov->second.image, cellW, cellH);
+            int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+            if (!img.rgba.empty()
+                && OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
+                const int oldCx = cox + f.atlas[2] / 2;
+                const int oldBottom = coy + f.atlas[3];
+                const int newCx = (bx0 + bx1) / 2;
+                const int newBottom = by1;
+                ovX = oldCx - newCx;
+                ovY = oldBottom - newBottom;
+                oi = &img;
+            }
+        }
+
         for (const Fragment& frag : f.fragments) {
             const int tx = (frag.tile % cols) * 32;
             const int ty = (frag.tile / cols) * 32;
             for (int yy = 0; yy < 32; ++yy) {
-                const int ay = ay0 + (frag.dst[1] + yy - coy);
                 const int dy = ty + yy;
-                if (ay < 0 || ay >= px.h || dy < 0 || dy >= sheetH) continue;
+                if (dy < 0 || dy >= sheetH) continue;
                 for (int xx = 0; xx < 32; ++xx) {
-                    const int ax = ax0 + (frag.dst[0] + xx - cox);
                     const int dx = tx + xx;
-                    if (ax < 0 || ax >= px.w || dx < 0 || dx >= sheetW) continue;
-                    const size_t si = (static_cast<size_t>(ay) * px.w + ax) * 4;
-                    if (px.rgba[si + 3] == 0) continue;
+                    if (dx < 0 || dx >= sheetW) continue;
+                    uint8_t r = 0, g = 0, b = 0, a = 0;
+                    if (oi) {
+                        // Override cell pixel at this cell coordinate.
+                        const int cx = frag.dst[0] + xx;
+                        const int cy = frag.dst[1] + yy;
+                        const int sx = cx - ovX;
+                        const int sy = cy - ovY;
+                        if (sx < 0 || sy < 0 || sx >= oi->cellW || sy >= oi->cellH)
+                            continue;
+                        const int cols2 = oi->w / oi->cellW;
+                        const int ox = (ov->second.cell % (cols2 > 0 ? cols2 : 1)) * oi->cellW;
+                        const int oy = (ov->second.cell / (cols2 > 0 ? cols2 : 1)) * oi->cellH;
+                        const size_t si = (static_cast<size_t>(oy + sy) * oi->w + ox + sx) * 4;
+                        if (si + 3 >= oi->rgba.size()) continue;
+                        r = oi->rgba[si + 0]; g = oi->rgba[si + 1];
+                        b = oi->rgba[si + 2]; a = oi->rgba[si + 3];
+                    } else {
+                        const int ay = ay0 + (frag.dst[1] + yy - coy);
+                        const int ax = ax0 + (frag.dst[0] + xx - cox);
+                        if (ax < 0 || ax >= px.w || ay < 0 || ay >= px.h) continue;
+                        const size_t si = (static_cast<size_t>(ay) * px.w + ax) * 4;
+                        r = px.rgba[si + 0]; g = px.rgba[si + 1];
+                        b = px.rgba[si + 2]; a = px.rgba[si + 3];
+                    }
+                    if (a == 0) continue;
                     const size_t di = (static_cast<size_t>(dy) * sheetW + dx) * 4;
-                    sheet[di + 0] = px.rgba[si + 0];
-                    sheet[di + 1] = px.rgba[si + 1];
-                    sheet[di + 2] = px.rgba[si + 2];
-                    sheet[di + 3] = px.rgba[si + 3];
+                    sheet[di + 0] = r;
+                    sheet[di + 1] = g;
+                    sheet[di + 2] = b;
+                    sheet[di + 3] = a;
                 }
             }
         }
