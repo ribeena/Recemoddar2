@@ -42,6 +42,7 @@ param(
     [string]$Axis = "auto",
     [int]$TwoSided = 0,
     [int]$UseEmbeddedTextures = 1,
+    [int]$Sprites = 0,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
     [double]$Strength = 1.0,
@@ -203,6 +204,9 @@ TwoSided=$TwoSided
 UseEmbeddedTextures=$UseEmbeddedTextures
 Debug=$ModelDebug
 ToggleKey=$ModelToggle
+
+[Sprites]
+Enable=$Sprites
 
 [PostProcess]
 Enable=$PostProcess

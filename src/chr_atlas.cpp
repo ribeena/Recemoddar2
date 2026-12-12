@@ -60,17 +60,12 @@ void ReadInts(const JsonValue* v, int* out, int n) {
     }
 }
 
-// A valid path is `<exe>\overrides\chr\chr%02d.{png,json}` (authoring pair).
-// The manifest names the sheet; the loader just needs the two files.
-std::wstring SlotPath(int slot, const wchar_t* ext) {
-    wchar_t buf[64];
-    std::swprintf(buf, 64, L"\\overrides\\chr\\chr%02d.%s", slot, ext);
-    return rec2::ExeDir() + buf;
-}
-
+// ---------------------------------------------------------------------------
 // Read just the root "front_column" / "cell" hints? No: every field below is
 // per-frame or per-sheet and required to place the quad, so the whole parse
 // must succeed before an atlas counts as usable.
+// ---------------------------------------------------------------------------
+
 bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
     JsonParser parser(text);
     const JsonValue root = parser.parse();
@@ -145,19 +140,32 @@ const Atlas* AtlasForSlot(int slot) {
         if (it != g_cache.end()) return it->second.get();
     }
 
-    const std::wstring jsonPath = SlotPath(slot, L"json");
+    // The authoring surface is the overrides/chr pair; the mods/chr pair is
+    // the shipped alternative (same files under the [Textures] OverrideDir,
+    // so the whole atlas ships in one tree).
+    struct Candidate { std::wstring prefix; const wchar_t* sub; };
+    const Candidate candidates[] = {
+        {rec2::ExeDir(), L"\\overrides\\chr\\chr%02d.json"},
+        {rec2::ExeDir(), L"\\mods\\chr\\chr%02d.json"},
+    };
+
     std::string text;
-    std::wstring used = jsonPath;
-    if (!ReadTextFileUtf8(jsonPath, text)) {
-        // Fall back to the converted-atlas folder next to the exe.
+    for (const Candidate& c : candidates) {
         wchar_t buf[64];
-        std::swprintf(buf, 64, L"%ls\\chr_atlas\\chr%02d.json",
-                      rec2::ExeDir().c_str(), slot);
-        used = buf;
-        if (!ReadTextFileUtf8(buf, text)) {
-            g_cache[slot] = nullptr;
-            return nullptr;
-        }
+        std::swprintf(buf, 64, L"%ls%ls", c.prefix.c_str(), c.sub);
+        std::wstring path(buf);
+        // Patch in the slot number.
+        const size_t pct = path.find(L"%02d");
+        if (pct == std::wstring::npos) continue;
+        wchar_t num[4];
+        std::swprintf(num, 4, L"%02d", slot);
+        path.replace(pct, 4, num);
+        if (ReadTextFileUtf8(path, text)) break;
+        text.clear();
+    }
+    if (text.empty()) {
+        g_cache[slot] = nullptr;
+        return nullptr;
     }
 
     auto atlas = std::make_shared<Atlas>();
