@@ -184,7 +184,48 @@ bool WriteGlb(const char* path) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // `loader_test.exe <file.glb>` inspects a real asset the way the runtime
+    // does: parts, their subset mapping, material names and bounds.  Used to
+    // check an exporter/converter output before it goes into the game.
+    if (argc > 1) {
+        std::wstring path;
+        for (const char* p = argv[1]; p && *p; ++p) {
+            path.push_back(static_cast<wchar_t>(
+                static_cast<unsigned char>(*p)));
+        }
+        rec2::model::Mesh mesh;
+        std::string error;
+        if (!rec2::model::Load(path, mesh, error,
+                               rec2::model::Axis::YUp)) {
+            std::printf("FAIL: %s: %s\n", argv[1], error.c_str());
+            return 1;
+        }
+        std::printf("%s\n", argv[1]);
+        std::printf("  parts=%zu materials=%zu images=%zu bounds=%s\n",
+                    mesh.parts.size(), mesh.materials.size(),
+                    mesh.images.size(), mesh.boundsValid ? "yes" : "no");
+        if (mesh.boundsValid) {
+            std::printf("  bounds (%.3f %.3f %.3f)-(%.3f %.3f %.3f)\n",
+                        mesh.boundsMin[0], mesh.boundsMin[1],
+                        mesh.boundsMin[2], mesh.boundsMax[0],
+                        mesh.boundsMax[1], mesh.boundsMax[2]);
+        }
+        const size_t limit = mesh.parts.size() < 80 ? mesh.parts.size() : 80;
+        for (size_t i = 0; i < limit; ++i) {
+            const rec2::model::Part& part = mesh.parts[i];
+            const char* material = "";
+            if (part.materialIndex < mesh.materials.size()) {
+                material = mesh.materials[part.materialIndex].name.c_str();
+            }
+            std::printf("  part %zu subset %d material \"%s\" verts %zu "
+                        "indices %zu\n",
+                        i, part.subsetIndex, material,
+                        part.vertices.size(), part.indices.size());
+        }
+        return 0;
+    }
+
     const char* path = "loader_test.glb";
     if (!WriteGlb(path)) {
         std::printf("FAIL: cannot write %s\n", path);

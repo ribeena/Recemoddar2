@@ -307,6 +307,13 @@ tests\loader_test.exe
 
 Expected: `loader test passed`, exit code 0.
 
+Pass a file to inspect a real asset instead of running the checks — same parser
+the runtime uses, printing bounds and the primitive-to-subset mapping:
+
+```bat
+tests\loader_test.exe ..\somewhere\shop_2nd.glb
+```
+
 ## In-game test
 
 `tests/run_in_game.ps1` builds a **disposable clean copy** of the retail install and
