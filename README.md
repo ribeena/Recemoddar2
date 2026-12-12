@@ -234,6 +234,16 @@ comments in the middle of data blocks, which the converter now skips; before
 that fix those files failed to parse. Every `.x` under `original\xfile` (229
 files) now loads.
 
+**Loaded is not the same as drawn.** The shop preloads every furniture variant
+for all shop levels and draws only the active set. In the Day 45 shop the drawn
+models are `shop_2nd`, `table\shop_shokutaku01`, `table\shop_shokutaku02`,
+`jutan\shop_jutan`, `jihanki\shop_jihanki02` and `sougen\heigen_sora`;
+`table\shop_table01/02`, `jutan\shop_jutan_tora` and the other `jihanki`
+variants are loaded but never drawn there, so editing them has no visible
+effect at that level. Use `[Models] Debug=1` and look for `DrawSubset` lines for
+the model you are replacing; a replacement that never logs `drawing replacement`
+is simply not on screen.
+
 A shop exported from Blender (Khronos glTF I/O) after editing the converted
 `.glb` renders the same room. **Start from a `.glb` produced by the current
 `tools/xfile_to_gltf.py`**: older converter output sorted each object's
