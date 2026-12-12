@@ -970,17 +970,20 @@ void BeforeSetTexture(DWORD* frame) {
         LeaveCriticalSection(&g_cs);
     }
 
-    // Phase 5: when a character-sprite atlas frame is active and the texture
-    // being bound is that slot's retail chr sheet, bind the rebuilt
-    // retail-order sheet instead (the atlas pixels in retail's layout).
-    if (sprite::ActiveSlot() >= 0) {
+    // Phase 5: when the texture being bound is a retail chrNN.bmp and that
+    // slot has an atlas, bind the rebuilt retail-order sheet instead (the
+    // atlas pixels in retail's own tile layout).  Keyed on the path, so it
+    // works for every draw of that character without any code hook.
+    {
         const std::string path = TexturePath(texture);
-        // bmp/chr/chrNN.bmp where NN == the active slot.
-        char want[16];
-        std::snprintf(want, sizeof(want), "chr%02d.bmp", sprite::ActiveSlot());
-        if (!path.empty() && path.find("bmp/chr/") != std::string::npos
-            && path.find(want) != std::string::npos) {
-            if (void* sheet = sprite::ActiveSheet()) {
+        const size_t slash = path.find_last_of("/\\");
+        const std::string base =
+            (slash == std::string::npos) ? path : path.substr(slash + 1);
+        // "chrNN.bmp" -> NN.
+        if (base.size() > 7 && base.compare(0, 3, "chr") == 0
+            && base.compare(base.size() - 4, 4, ".bmp") == 0) {
+            const int slot = std::atoi(base.c_str() + 3);
+            if (void* sheet = sprite::SheetForChrTexture(slot)) {
                 frame[3] = reinterpret_cast<DWORD>(sheet);
                 texture = sheet;
                 cls = FilterClass::Character;

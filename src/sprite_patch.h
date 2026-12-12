@@ -21,22 +21,21 @@
 namespace rec2 {
 namespace sprite {
 
-// Called once at load; installs the emitter hook when [Sprites] is enabled.
-// Returns true when the hook is installed (or was already).
+// Called once at load. When [Sprites] is enabled, reports the atlas slots.
+// The overlay itself is a SetTexture substitution, so no code hook is needed.
+// Returns true when ready.
 bool Install();
 
-// True when the emitter hook is active.
+// True when the sprite overlay is active.
 bool Enabled();
 
-// Debug: how many frames were drawn through the atlas twin.
+// Debug: how many slots have a rebuilt sheet.
 unsigned long long AtlasFramesDrawn();
 
-// The rebuilt retail-order sheet for the active atlas frame (or nullptr).
-// Consulted by the Phase 3 SetTexture seam to substitute the atlas pixels.
-void* ActiveSheet();
-
-// The active character slot, or -1.
-int ActiveSlot();
+// For a bound retail chrNN.bmp, returns the rebuilt retail-order sheet for
+// that slot (or nullptr when the slot has no atlas / the feature is off).
+// Called from the Phase 3 SetTexture seam.
+void* SheetForChrTexture(int slot);
 
 }  // namespace sprite
 }  // namespace rec2
