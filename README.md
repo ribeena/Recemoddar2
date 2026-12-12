@@ -216,6 +216,24 @@ also verified in the same scene, as were added geometry and material names: an
 extra floor primitive named `*walls` renders with the live wallpaper, and one
 named after a packed image renders that image.
 
+**Furniture works the same way.** Anything loaded through `Load3D` can be
+replaced, not just the room: in the shop that is `xfile\table\shop_table01.x`,
+`shop_shokutaku01/02.x`, `xfile\jutan\shop_jutan(.tora).x` and the
+`xfile\jihanki\*.x` vending machines (2, 4, 3, 1, 1, 3-5 subsets respectively).
+`tools/xfile_to_gltf.py` converts them and the replacement maps one primitive
+per retail subset exactly as before. Verified by retexturing every table and rug
+model to a packed checker image: the tables, counters and rug all switched to
+the checker while the rest of the room kept its textures. Smaller models are
+also where the material-name layer matters most — rename one of a vending
+machine's subsets to `*flooring` and it follows the player's floor, name it
+`shop_screen.bmp` and it picks up that image. A whole new table can be added to
+such a model as extra primitives; they draw with the model on its last subset.
+
+Note that some retail `.x` files (for example `jutan\shop_jutan.x`) contain `//`
+comments in the middle of data blocks, which the converter now skips; before
+that fix those files failed to parse. Every `.x` under `original\xfile` (229
+files) now loads.
+
 A shop exported from Blender (Khronos glTF I/O) after editing the converted
 `.glb` renders the same room. **Start from a `.glb` produced by the current
 `tools/xfile_to_gltf.py`**: older converter output sorted each object's
