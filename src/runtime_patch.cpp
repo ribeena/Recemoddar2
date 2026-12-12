@@ -87,6 +87,61 @@ bool Float(uintptr_t va, float expected, float value) {
     return Replace(va, &expected, &value, sizeof(value));
 }
 
+// ---------------------------------------------------------------------------
+// Inline hook installation.
+//
+// Steals `stolenLen` bytes at `runtimeVa` into an executable trampoline and
+// patches the site with `jmp [targetSlot]` (+ NOP filler).  The trampoline is
+// the stolen bytes followed by `jmp [resumeSlot]`, so a hooked call that is not
+// handled by the hook can continue the original exactly.
+//
+// `targetSlot` and `resumeSlot` are pointer variables the caller owns; the
+// hook emits `FF 25 <abs32>` (indirect jmp through a slot) so the target may
+// live anywhere in the 32-bit address space.
+// ---------------------------------------------------------------------------
+
+namespace {
+void EmitIndirectJmp(uint8_t* p, void** slot) {
+    p[0] = 0xFF;
+    p[1] = 0x25;
+    const uint32_t addr = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(slot));
+    std::memcpy(p + 2, &addr, 4);
+}
+}  // namespace
+
+bool InstallInline(uintptr_t runtimeVa, const uint8_t* prefix, size_t prefixLen,
+                   size_t stolenLen, void** targetSlot, void** resumeSlot,
+                   void** trampolineOut) {
+    if (!prefix || prefixLen > stolenLen) return false;
+
+    const uint8_t* original = reinterpret_cast<const uint8_t*>(runtimeVa);
+    if (std::memcmp(original, prefix, prefixLen) != 0) {
+        LogAt(0, "patch mismatch at 0x%08X", static_cast<unsigned>(runtimeVa));
+        return false;
+    }
+
+    auto* code = static_cast<uint8_t*>(VirtualAlloc(
+        nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!code) {
+        LogAt(0, "VirtualAlloc(trampoline) failed: %lu", GetLastError());
+        return false;
+    }
+    std::memcpy(code, original, stolenLen);
+    EmitIndirectJmp(code + stolenLen, resumeSlot);
+
+    uint8_t replacement[16] = {};
+    EmitIndirectJmp(replacement, targetSlot);
+    for (size_t i = 6; i < stolenLen; ++i) replacement[i] = 0x90;
+
+    if (!Write(runtimeVa, replacement, stolenLen)) {
+        VirtualFree(code, 0, MEM_RELEASE);
+        return false;
+    }
+
+    *trampolineOut = code;
+    return true;
+}
+
 void ApplyPhase1() {
     LogAt(1, "exe base 0x%08X; known retail 1.108: %s",
           static_cast<unsigned>(Base()), KnownRetail() ? "yes" : "NO");

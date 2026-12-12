@@ -130,6 +130,7 @@ constexpr DWORD kRsLighting           = 137;
 
 constexpr DWORD kTsColorOp            = 1;
 constexpr DWORD kTsColorArg1          = 2;
+constexpr DWORD kTsColorArg2          = 3;
 constexpr DWORD kTsAlphaOp            = 4;
 constexpr DWORD kTsAlphaArg1          = 5;
 constexpr DWORD kTsMagFilter          = 16;

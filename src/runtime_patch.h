@@ -26,6 +26,14 @@ bool Replace(uintptr_t va, const void* expected, const void* replacement, size_t
 bool Dword(uintptr_t va, uint32_t expected, uint32_t value);
 bool Float(uintptr_t va, float expected, float value);
 
+// Install an inline hook: steal `stolenLen` bytes at `runtimeVa` into a
+// trampoline (verified against `prefix`/`prefixLen`), patch the site with
+// `jmp [targetSlot]`, and return the trampoline in `trampolineOut`.  The
+// trampoline replays the stolen bytes then `jmp [resumeSlot]`.
+bool InstallInline(uintptr_t runtimeVa, const uint8_t* prefix, size_t prefixLen,
+                   size_t stolenLen, void** targetSlot, void** resumeSlot,
+                   void** trampolineOut);
+
 // Phase 1: report the image and apply no patches yet.
 void ApplyPhase1();
 

@@ -119,6 +119,14 @@ struct ModelsConfig {
     std::wstring toggleKey;
 };
 
+struct SpritesConfig {
+    // Draw character-sprite frames from an atlas pair (overrides/chr/chrNN.png
+    // + .json, the chr_unpack.py authoring format) instead of the retail sheet.
+    // The atlas may contain appended frames (ids the retail .idx never
+    // references), which formdata has no data for and would otherwise not draw.
+    bool enable = false;
+};
+
 // Configuration read from recemmodar2.ini beside recettear.exe.
 struct Config {
     // 0 = errors only, 1 = info/summary, 2 = every device call, 3 = verbose args.
@@ -136,6 +144,7 @@ struct Config {
     PostProcessConfig postProcess;
     TexturesConfig textures;
     ModelsConfig models;
+    SpritesConfig sprites;
 };
 
 // Loads the ini once, deriving the exe directory. Safe to call from DllMain.

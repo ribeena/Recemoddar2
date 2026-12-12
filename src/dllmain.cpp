@@ -5,6 +5,7 @@
 #include "model_patch.h"
 #include "proxy.h"
 #include "runtime_patch.h"
+#include "sprite_patch.h"
 #include "texture_patch.h"
 
 namespace {
@@ -50,6 +51,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
         rec2::patch::ApplyPhase1();
         rec2::tex::Install();
         rec2::model::Install();
+        rec2::sprite::Install();
         break;
 
     case DLL_PROCESS_DETACH:

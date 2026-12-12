@@ -122,6 +122,10 @@ void LoadConfig(HMODULE self) {
     m.useEmbeddedTextures = readInt(L"Models", L"UseEmbeddedTextures", 1) != 0;
     m.debug = readInt(L"Models", L"Debug", 0) != 0;
     m.toggleKey = ToLower(readString(L"Models", L"ToggleKey", L""));
+
+    // [Sprites]
+    SpritesConfig& s = g_cfg.sprites;
+    s.enable = readInt(L"Sprites", L"Enable", 0) != 0;
 }
 
 const Config& Cfg() { return g_cfg; }

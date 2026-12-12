@@ -91,6 +91,7 @@
     <ClCompile Include="src\presentation.cpp" />
     <ClCompile Include="src\proxy.cpp" />
     <ClCompile Include="src\runtime_patch.cpp" />
+    <ClCompile Include="src\sprite_patch.cpp" />
     <ClCompile Include="src\texture_patch.cpp" />
   </ItemGroup>
 
@@ -106,6 +107,7 @@
     <ClInclude Include="src\presentation.h" />
     <ClInclude Include="src\proxy.h" />
     <ClInclude Include="src\runtime_patch.h" />
+    <ClInclude Include="src\sprite_patch.h" />
     <ClInclude Include="src\texture_patch.h" />
   </ItemGroup>
 
