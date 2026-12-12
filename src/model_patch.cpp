@@ -27,6 +27,7 @@
 #include "model_loader.h"
 #include "proxy.h"
 #include "runtime_patch.h"
+#include "texture_patch.h"
 
 #include <windows.h>
 
@@ -87,6 +88,7 @@ using DrawIndexedFn = HRESULT (WINAPI*)(void* self, DWORD primType, UINT minInde
                                         UINT primitiveCount);
 using GetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD* value);
 using SetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD value);
+using GetTextureFn = HRESULT (WINAPI*)(void* self, DWORD stage, void** texture);
 
 constexpr int kDevSlotCreateVertexBuffer = 23;
 constexpr int kDevSlotCreateIndexBuffer  = 24;
@@ -121,6 +123,8 @@ struct Replacement {
 };
 
 std::unordered_map<void*, std::shared_ptr<Replacement>> g_models;
+std::unordered_map<void*, std::wstring> g_meshFiles;  // debug: mesh -> Load3D path
+std::unordered_map<void*, unsigned> g_diagDraws;      // debug: logged subsets per mesh
 CRITICAL_SECTION g_cs;
 bool g_csInit = false;
 bool g_installed = false;
@@ -188,6 +192,19 @@ void* GameDevice() {
     void* device = Device();
     if (device) return device;
     return *reinterpret_cast<void**>(Va(kDeviceGlobalVa));
+}
+
+// Debug only: the asset path LoadImage used for the texture the game has bound
+// to stage 0 right now. Answers "which retail image does this subset use?".
+std::string BoundTexturePath() {
+    auto getTexture = reinterpret_cast<GetTextureFn>(
+        RealDeviceSlot(d3d8::kSlotGetTexture));
+    if (!getTexture) return std::string();
+    void* texture = nullptr;
+    if (FAILED(getTexture(GameDevice(), 0, &texture)) || !texture) {
+        return std::string();
+    }
+    return tex::TexturePath(texture);
 }
 
 void ReleaseResource(void* resource) {
@@ -426,6 +443,27 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
         return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
     }
 
+    if (Cfg().models.debug) {
+        std::wstring name;
+        bool log = false;
+        EnterCriticalSection(&g_cs);
+        unsigned& draws = g_diagDraws[self];
+        if (draws < 60) {
+            ++draws;
+            log = true;
+            auto it = g_meshFiles.find(self);
+            if (it != g_meshFiles.end()) name = it->second;
+        }
+        LeaveCriticalSection(&g_cs);
+        if (log) {
+            const std::string path = BoundTexturePath();
+            LogAt(2, "models: %ls subset %u texture %s",
+                  name.empty() ? L"?" : name.c_str(),
+                  static_cast<unsigned>(attribId),
+                  path.empty() ? "(none)" : path.c_str());
+        }
+    }
+
     std::shared_ptr<Replacement> rep = FindReplacement(self);
     if (!rep) {
         return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
@@ -511,6 +549,12 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
     const uint32_t subsetCount = *reinterpret_cast<uint32_t*>(
         static_cast<char*>(out) + 0x10);
     if (!mesh) return result;
+
+    if (Cfg().models.debug && filename && *filename) {
+        EnterCriticalSection(&g_cs);
+        g_meshFiles[mesh] = AnsiToWide(filename);
+        LeaveCriticalSection(&g_cs);
+    }
 
     ++g_loads;
     EnsureVtableHooked(mesh);

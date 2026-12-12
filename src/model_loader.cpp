@@ -298,12 +298,15 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                         nodeName = nm->stringValue;
                     }
 
-                    // The exporter records the retail subset index where this
-                    // mesh's primitives begin.  It survives Blender round-trips
-                    // (object custom properties), so a Blender-exported shop
-                    // maps to the right DrawSubset even when the meshes are
-                    // split/collapsed differently.  Each primitive in this mesh
-                    // gets a successive subset index.
+                    // The exporter numbers every primitive with the retail
+                    // DrawSubset index it replaces and also records where the
+                    // mesh's primitives begin on the node.  The position is
+                    // the primary contract: the exporter emits primitives in
+                    // each mesh's MeshMaterialList order, which is exactly the
+                    // engine's subset order, so `IndexMode=primitive` maps
+                    // DrawSubset(n) to part n even when a Blender re-export
+                    // drops `extras`.  When the extras are present (custom
+                    // properties enabled) they are an exact override.
                     int nodeSubsetStart = -1;
                     if (const JsonValue* ex = Field(node, "extras");
                         ex && ex->type == JsonValue::Object) {

@@ -149,15 +149,19 @@ engine's models, collision or floor data.
   its `DrawSubset` slot (`+0xC`) in place once, and forwards for every mesh that
   has no replacement. A replaced mesh draws its own geometry with the material,
   texture and render state the game bound for that subset.
-- **Subset mapping:** retail builds one `DrawSubset` per `.x` material-list entry
-  (53 in the Day 45 shop, not 22 unique materials), and the exporter writes one
-  glTF primitive per entry in the same order. `[Models] IndexMode=primitive`
-  (default) maps part *i* to `DrawSubset(i)`; `material` is an escape hatch for
-  assets that really deduplicate per material. A Blender import/export keeps the
-  object names and the per-object primitive order, so the same positional
-  mapping still lines up after a round-trip. Assets from
-  `tools/xfile_to_gltf.py` additionally carry the exact subset index per
-  primitive, which wins when present.
+- **Subset mapping:** retail builds one `DrawSubset` per entry in each mesh's
+  `MeshMaterialList`, **in declaration order** (53 in the Day 45 shop, not 22
+  unique materials). That order is *not* ascending global-material order: in
+  `shop_2nd.x`, `Box03` declares `yuka_ita`, `kabe_nomal`, `shop_window`,
+  `shop_hasira`, so the floor is subset 1 and the wall is subset 2 even though
+  their global material indices are 16 and 17. `tools/xfile_to_gltf.py` emits
+  primitives in that order, one glTF primitive per entry, so
+  `[Models] IndexMode=primitive` (default) maps part *i* to `DrawSubset(i)`.
+  A Blender import/export keeps the object names, the per-object primitive
+  order and the material-slot order, so the positional mapping still lines up
+  after a round-trip. Assets from the converter also carry the exact subset
+  index in `extras`, which wins when Blender preserves custom properties; the
+  positional mapping is what makes it work when they are dropped.
 - **Coordinate space:** glTF is right-handed; retail's `.x` vertex buffer is
   left-handed (and includes the scene's `Frame_World` z-flip). The loader negates
   Z on positions and normals, which makes the replacement bounds match the
@@ -192,7 +196,12 @@ to the replacement too. Runtime `ToggleKey` hand-back to the original `.x` was
 also verified in the same scene.
 
 A shop exported from Blender (Khronos glTF I/O) after editing the converted
-`.glb` renders the same room; the glTF only has to keep:
+`.glb` renders the same room. **Start from a `.glb` produced by the current
+`tools/xfile_to_gltf.py`**: older converter output sorted each object's
+primitives by global material index, which shifted `DrawSubset` after any
+multi-material object (the floor and wall in `Box03`). Re-importing the fixed
+file gives Blender the right primitive/material order, and a subsequent export
+keeps it. The glTF only has to keep:
 
 - **Materials enabled.** With the exporter's `Materials` option off, Blender
   writes a single primitive for each multi-material object, so the shop loses 6

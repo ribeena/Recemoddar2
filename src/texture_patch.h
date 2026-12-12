@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <string>
+
 namespace rec2 {
 namespace tex {
 
@@ -24,6 +26,10 @@ void BeforeSetTexture(DWORD* frame);
 // asset path LoadImage saw. Used by the per-texture filter overrides.
 enum class FilterClass { Other, Character, Item, Mesh };
 FilterClass BoundFilterClass();
+
+// Asset path LoadImage used for this texture object, or "" if unknown. Lets the
+// model debug log show which retail image a DrawSubset is drawing with.
+std::string TexturePath(void* texture);
 
 // Called once per presented frame; drives the leak sweep.
 void OnPresent();

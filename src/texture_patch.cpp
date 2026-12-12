@@ -120,6 +120,7 @@ struct GameImage {
 
 std::unordered_map<void*, Override> g_map;   // original texture -> override
 std::unordered_map<void*, FilterClass> g_class;  // texture pointer -> filter class
+std::unordered_map<void*, std::string> g_paths;  // texture pointer -> LoadImage path
 std::unordered_map<std::string, std::wstring> g_lookup;  // game path -> file ("" none)
 FilterClass g_boundClass = FilterClass::Other;  // class of stage-0 bound texture
 CRITICAL_SECTION g_cs;
@@ -674,10 +675,12 @@ void DropOverride(void* originalTexture) {
     if (it != g_map.end()) {
         g_class.erase(it->second.texture);
         g_class.erase(originalTexture);
+        g_paths.erase(it->second.texture);
         ReleaseTexture(it->second.texture);
         g_map.erase(it);
         ++g_stats.released;
     }
+    g_paths.erase(originalTexture);
     LeaveCriticalSection(&g_cs);
 }
 
@@ -704,6 +707,7 @@ void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
 
     EnterCriticalSection(&g_cs);
     g_class[original] = cls;
+    if (path && *path) g_paths[original] = path;
     LeaveCriticalSection(&g_cs);
 
     if (!path || !*path) return;
@@ -756,6 +760,7 @@ void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
     EnterCriticalSection(&g_cs);
     g_map[original] = Override{ours, decoded.width, decoded.height, g_present, file};
     g_class[ours] = cls;
+    g_paths[ours] = path;
     LeaveCriticalSection(&g_cs);
 
     ++g_stats.replaced;
@@ -776,11 +781,13 @@ void __cdecl Hook_ReleaseGroup(int group) {
             auto it = g_map.find(image->texture);
             if (it != g_map.end()) {
                 g_class.erase(it->second.texture);
+                g_paths.erase(it->second.texture);
                 ReleaseTexture(it->second.texture);
                 g_map.erase(it);
                 ++g_stats.released;
             }
             g_class.erase(image->texture);
+            g_paths.erase(image->texture);
         }
         LeaveCriticalSection(&g_cs);
     }
@@ -886,6 +893,15 @@ bool Install() {
               loadOk ? 1 : 0, releaseOk ? 1 : 0);
     }
     return g_installed;
+}
+
+std::string TexturePath(void* texture) {
+    if (!texture || !g_csInit) return std::string();
+    EnterCriticalSection(&g_cs);
+    auto it = g_paths.find(texture);
+    const std::string path = (it != g_paths.end()) ? it->second : std::string();
+    LeaveCriticalSection(&g_cs);
+    return path;
 }
 
 void BeforeSetTexture(DWORD* frame) {
