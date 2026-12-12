@@ -695,6 +695,20 @@ double BoundsDistance(const float* amin, const float* amax,
     return d;
 }
 
+void ReleaseReplacement(Replacement& rep) {
+    for (GpuPart& gpu : rep.gpu) {
+        ReleaseResource(gpu.vb);
+        ReleaseResource(gpu.ib);
+        gpu.vb = nullptr;
+        gpu.ib = nullptr;
+    }
+    for (void* texture : rep.ownedTextures) {
+        tex::ReleaseOwnedTexture(texture);
+    }
+    rep.ownedTextures.clear();
+    rep.textureCache.clear();
+}
+
 // ---------------------------------------------------------------------------
 // DrawSubset hook
 // ---------------------------------------------------------------------------
@@ -860,6 +874,32 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
         static_cast<char*>(out) + 0x10);
     if (!mesh) return result;
 
+    // The game destroys and reloads models as the shop layout, floor or day
+    // changes, and D3D/CRT can hand a new mesh the address of an old one.  Any
+    // replacement recorded for that address belongs to the dead mesh, so drop
+    // it before deciding whether *this* load has an override.  Without this a
+    // model that has no override at all can be drawn with the previous model's
+    // geometry - which is exactly the kind of "some furniture is wrong
+    // sometimes" that only shows up after a scene change.
+    bool reusedAddress = false;
+    {
+        EnterCriticalSection(&g_cs);
+        auto stale = g_models.find(mesh);
+        if (stale != g_models.end()) {
+            ReleaseReplacement(*stale->second);
+            g_models.erase(stale);
+            reusedAddress = true;
+        }
+        g_meshFiles.erase(mesh);
+        g_diagDraws.erase(mesh);
+        g_subsetBindings.erase(mesh);
+        LeaveCriticalSection(&g_cs);
+    }
+    if (reusedAddress) {
+        LogAt(2, "models: mesh %p reused by %s; dropped the stale replacement",
+              mesh, filename ? filename : "?");
+    }
+
     if (Cfg().models.debug && filename && *filename) {
         EnterCriticalSection(&g_cs);
         g_meshFiles[mesh] = AnsiToWide(filename);
@@ -937,6 +977,34 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
     LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets%s)",
           filename ? filename : "?", file.c_str(), rep->mesh.parts.size(),
           static_cast<unsigned>(subsetCount), usedZUp ? ", z-up axes" : "");
+
+    // Which primitive lands on which retail subset is the whole contract, and
+    // a Blender round-trip can quietly change it (primitive order follows the
+    // object's material-slot order).  Log the mapping so a wrong export is
+    // visible without guessing: subset, material name and size per part.
+    if (Cfg().models.debug) {
+        const size_t limit = rep->mesh.parts.size() < 80
+            ? rep->mesh.parts.size() : 80;
+        for (size_t i = 0; i < limit; ++i) {
+            const Part& part = rep->mesh.parts[i];
+            std::string material;
+            if (part.materialIndex < rep->mesh.materials.size()) {
+                material = rep->mesh.materials[part.materialIndex].name;
+            }
+            if (part.subsetIndex >= 0) {
+                LogAt(2, "models:   part %zu -> explicit subset %d, material \"%s\", %zu verts",
+                      i, part.subsetIndex, material.c_str(),
+                      part.vertices.size());
+            } else if (rep->indexByPrimitive) {
+                LogAt(2, "models:   part %zu -> subset %zu (positional), material \"%s\", %zu verts",
+                      i, i, material.c_str(), part.vertices.size());
+            } else {
+                LogAt(2, "models:   part %zu -> subset %zu (material index), material \"%s\", %zu verts",
+                      i, static_cast<size_t>(part.materialIndex),
+                      material.c_str(), part.vertices.size());
+            }
+        }
+    }
 
     // Fewer primitives than retail subsets means the export lost the
     // per-material split: Blender writes a single primitive for a
@@ -1083,13 +1151,7 @@ void Shutdown() {
     if (g_csInit) {
         EnterCriticalSection(&g_cs);
         for (auto& entry : g_models) {
-            for (GpuPart& gpu : entry.second->gpu) {
-                ReleaseResource(gpu.vb);
-                ReleaseResource(gpu.ib);
-            }
-            for (void* texture : entry.second->ownedTextures) {
-                tex::ReleaseOwnedTexture(texture);
-            }
+            ReleaseReplacement(*entry.second);
         }
         g_models.clear();
         g_subsetBindings.clear();
