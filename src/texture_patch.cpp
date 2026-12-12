@@ -849,6 +849,25 @@ bool Enabled() { return g_installed; }
 
 const Stats& GetStats() { return g_stats; }
 
+void* CreateTextureFromImage(const std::vector<uint8_t>& data,
+                             const std::string& extension) {
+    if (data.empty()) return nullptr;
+    Decoded decoded;
+    if (!DecodeBytes(extension, data, decoded)) return nullptr;
+    return CreateTextureFromDecoded(GameDevice(), decoded);
+}
+
+void* CreateTextureFromFile(const std::wstring& path) {
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(path, bytes)) return nullptr;
+    const size_t dot = path.find_last_of(L'.');
+    const std::wstring ext = (dot == std::wstring::npos)
+        ? std::wstring() : Lower(path.substr(dot));
+    return CreateTextureFromImage(bytes, WideToAnsi(ext));
+}
+
+void ReleaseOwnedTexture(void* texture) { ReleaseTexture(texture); }
+
 bool Install() {
     if (g_installed) return true;
     if (!Cfg().textures.enable) {
@@ -947,6 +966,10 @@ bool LiveInSlotTable(void* texture) {
 }
 
 } // namespace
+
+bool IsLiveTexture(void* texture) {
+    return texture && LiveInSlotTable(texture);
+}
 
 void OnPresent() {
     if (!g_installed || !g_csInit) return;

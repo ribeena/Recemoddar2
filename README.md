@@ -178,6 +178,25 @@ engine's models, collision or floor data.
 - **Partial assets:** subsets the replacement omits follow
   `[Models] MissingSubsets=skip|original` (skip = full replacement, original =
   draw the retail subset).
+- **Added geometry:** primitives past the retail subset count (a new object in
+  Blender, or an explicit subset index that does not exist in the retail mesh)
+  are drawn once, at the last retail subset, with their own material. Before
+  this they were silently dropped, which made "replace the room *and* add a
+  counter" impossible without splitting the model. Retail parts still map
+  positionally, so an unedited export behaves exactly as before.
+- **Material names are the flexible channel.** Names survive Blender
+  round-trips (unlike `extras`), so the loader treats them as author intent:
+  - `*flooring`, `*walls`, `*ceiling`, `*exterior`: the texture the game is
+    *currently* using for that category. This is the player's chosen
+    floor/wallpaper, and it follows a time-of-day change, without the mod
+    shipping a texture.
+  - `*subsetN`: the live texture bound for retail subset `N`.
+  - `wood.bmp`, `textures/wood.png`: that image — packed in the `.glb`, found
+    next to it, or an already-loaded retail texture with the same file name.
+  - a converter name (`Material__…`, `xof_default`, `nohit`): inherit the
+    game's texture for the subset. This is why the retail room keeps following
+    the player's customisation with no extra work; rename the material only
+    when you want to override a specific part.
 - **Lookup:** `mods\xfile\shop\shop_2nd.x` is replaced by
   `mods\xfile\shop\shop_2nd.glb`, `.gltf` or `.obj`, in that order.
 - **Debug:** `[Models] Debug=1` logs each `Load3D`, the mesh pointer, FVF, subset
@@ -193,7 +212,9 @@ and floor/wall textures are engine-supplied and follow the game's own
 customisation/time-of-day swaps; because the replacement is drawn with whatever
 texture the game binds for that subset, Phase 3 overrides of those textures apply
 to the replacement too. Runtime `ToggleKey` hand-back to the original `.x` was
-also verified in the same scene.
+also verified in the same scene, as were added geometry and material names: an
+extra floor primitive named `*walls` renders with the live wallpaper, and one
+named after a packed image renders that image.
 
 A shop exported from Blender (Khronos glTF I/O) after editing the converted
 `.glb` renders the same room. **Start from a `.glb` produced by the current
@@ -213,6 +234,11 @@ keeps it. The glTF only has to keep:
   converter writes `UNSIGNED_INT`; both are read as integers (they must not be
   normalised like colour bytes, or every triangle collapses to index 0).
   Likewise `COLOR_0` may be float `VEC4` or `VEC3`, or normalised packed bytes.
+- **Material names.** Blender preserves them and the loader uses them for
+  authoring decisions (see the material-name list above). `extras` are not
+  needed: subset mapping is positional, and any object order Blender preserves
+  is the order the loader uses. New objects can be appended without disturbing
+  the retail parts.
 
 ## What Phase 1 proves
 

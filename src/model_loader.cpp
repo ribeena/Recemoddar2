@@ -1,10 +1,13 @@
 // Phase 4 model parsing.
 //
 // .glb/.gltf: the subset produced by recettear-re's tools/xfile_to_gltf.py
-// (one glTF mesh per .x Mesh, one primitive per global material) plus enough
-// of the general spec for a Blender export: triangle primitives, one buffer
-// (GLB chunk or external .bin), float/ubyte/ushort accessors, and a node tree
-// with a matrix or TRS transform.
+// (one glTF mesh per .x Mesh, one primitive per MeshMaterialList entry) plus
+// enough of the general spec for a Blender export: triangle primitives, one
+// buffer (GLB chunk or external .bin), float/ubyte/ushort accessors, and a node
+// tree with a matrix or TRS transform. Material names and their base-colour
+// images are parsed as well; the runtime uses the name (which survives a
+// Blender round-trip) to decide between inheriting the game's live subset
+// texture and binding a replacement image.
 //
 // .obj: a deliberately small triangle-mesh reader. It is the fallback for
 // hand-authored geometry and does not need materials or smoothing groups.
@@ -84,6 +87,39 @@ int AttrIndex(const JsonValue* attrs, const char* name) {
 
 const JsonValue* Field(const JsonValue& v, const char* key) {
     return v.find(key);
+}
+
+std::string BaseName(std::string path) {
+    for (char& c : path) if (c == '\\') c = '/';
+    const size_t slash = path.find_last_of('/');
+    return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+std::vector<uint8_t> DecodeBase64(const std::string& text) {
+    std::vector<uint8_t> out;
+    out.reserve(text.size() * 3 / 4);
+    unsigned value = 0;
+    int bits = 0;
+    for (char c : text) {
+        if (c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t') {
+            if (c == '=') break;
+            continue;
+        }
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        if (v < 0) continue;
+        value = (value << 6) | static_cast<unsigned>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((value >> bits) & 0xFFu));
+        }
+    }
+    return out;
 }
 
 // Reads one accessor into `components` floats per element. Integer components
@@ -265,6 +301,110 @@ uint32_t ToD3DColor(float r, float g, float b) {
         return static_cast<unsigned>(v * 255.0f + 0.5f);
     };
     return 0xFF000000u | (clamp(r) << 16) | (clamp(g) << 8) | clamp(b);
+}
+
+// glTF material names and their base-colour images.  The name is the portable
+// part of a Blender round-trip (extras are dropped unless custom properties
+// are enabled), so the name is what carries author intent:
+//
+//   *flooring / *walls / *ceiling / *exterior   live retail texture by role
+//   *subsetN                                    live texture of retail subset N
+//   wood.bmp / textures/wood.png                that image (packed or on disk)
+//   Material__... / xof_default / nohit         converter-generated: inherit
+//
+// Images are read from the GLB binary chunk or a data URI; external URIs are
+// resolved at draw time against the .glb's directory and the game's live
+// textures.
+void ParseMaterials(const JsonValue& root, const std::string& buffer, Mesh& mesh) {
+    const JsonValue* images = Field(root, "images");
+    if (images && images->type == JsonValue::Array) {
+        const JsonValue* views = Field(root, "bufferViews");
+        for (size_t i = 0; i < images->arrayValue.size(); ++i) {
+            const JsonValue& src = images->arrayValue[i];
+            Image img;
+            if (const JsonValue* n = Field(src, "name");
+                n && n->type == JsonValue::String) {
+                img.name = n->stringValue;
+            }
+            if (const JsonValue* m = Field(src, "mimeType");
+                m && m->type == JsonValue::String) {
+                img.mime = m->stringValue;
+            }
+            if (const JsonValue* uri = Field(src, "uri");
+                uri && uri->type == JsonValue::String) {
+                const std::string& u = uri->stringValue;
+                if (u.compare(0, 5, "data:") == 0) {
+                    const size_t comma = u.find(',');
+                    const size_t semi = u.find(';');
+                    if (semi != std::string::npos && comma != std::string::npos
+                        && semi < comma && img.mime.empty()) {
+                        img.mime = u.substr(5, semi - 5);
+                    }
+                    if (comma != std::string::npos) {
+                        img.data = DecodeBase64(u.substr(comma + 1));
+                    }
+                } else {
+                    img.uri = u;
+                }
+                if (img.name.empty()) img.name = BaseName(u);
+            } else if (const JsonValue* bv = Field(src, "bufferView");
+                       bv && bv->type == JsonValue::Number) {
+                const int vi = static_cast<int>(bv->numberValue);
+                if (views && views->type == JsonValue::Array && vi >= 0
+                    && static_cast<size_t>(vi) < views->arrayValue.size()) {
+                    const JsonValue& view = views->arrayValue[static_cast<size_t>(vi)];
+                    const size_t off = Field(view, "byteOffset")
+                        ? static_cast<size_t>(Field(view, "byteOffset")->numberValue) : 0;
+                    const size_t len = Field(view, "byteLength")
+                        ? static_cast<size_t>(Field(view, "byteLength")->numberValue) : 0;
+                    if (len && off + len <= buffer.size()) {
+                        const auto* begin = reinterpret_cast<const uint8_t*>(
+                            buffer.data()) + off;
+                        img.data.assign(begin, begin + len);
+                    }
+                }
+            }
+            if (img.name.empty()) img.name = "image" + std::to_string(i);
+            mesh.images.push_back(std::move(img));
+        }
+    }
+
+    std::vector<int> textureImage;
+    if (const JsonValue* textures = Field(root, "textures");
+        textures && textures->type == JsonValue::Array) {
+        for (const JsonValue& t : textures->arrayValue) {
+            const JsonValue* s = Field(t, "source");
+            textureImage.push_back((s && s->type == JsonValue::Number)
+                ? static_cast<int>(s->numberValue) : -1);
+        }
+    }
+
+    if (const JsonValue* materials = Field(root, "materials");
+        materials && materials->type == JsonValue::Array) {
+        for (size_t i = 0; i < materials->arrayValue.size(); ++i) {
+            const JsonValue& src = materials->arrayValue[i];
+            Material mat;
+            if (const JsonValue* n = Field(src, "name");
+                n && n->type == JsonValue::String) {
+                mat.name = n->stringValue;
+            }
+            if (mat.name.empty()) mat.name = "material" + std::to_string(i);
+            if (const JsonValue* pbr = Field(src, "pbrMetallicRoughness");
+                pbr && pbr->type == JsonValue::Object) {
+                if (const JsonValue* bt = Field(*pbr, "baseColorTexture");
+                    bt && bt->type == JsonValue::Object) {
+                    const JsonValue* ti = Field(*bt, "index");
+                    if (ti && ti->type == JsonValue::Number) {
+                        const int t = static_cast<int>(ti->numberValue);
+                        if (t >= 0 && static_cast<size_t>(t) < textureImage.size()) {
+                            mat.image = textureImage[static_cast<size_t>(t)];
+                        }
+                    }
+                }
+            }
+            mesh.materials.push_back(std::move(mat));
+        }
+    }
 }
 
 void CollectGltfNode(const JsonValue& root, const std::string& buffer,
@@ -532,6 +672,7 @@ bool LoadGltf(const std::wstring& path, Mesh& mesh, std::string& error, Axis axi
     }
 
     std::vector<int> roots;
+    ParseMaterials(root, buffer, mesh);
     const JsonValue* nodes = Field(root, "nodes");
     if (const JsonValue* scenes = Field(root, "scenes");
         scenes && scenes->type == JsonValue::Array) {
@@ -712,6 +853,10 @@ bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error, Axis axis
 bool Load(const std::wstring& path, Mesh& mesh, std::string& error, Axis axis) {
     mesh = Mesh{};
     error.clear();
+
+    const size_t slash = path.find_last_of(L"\\/");
+    mesh.baseDir = (slash == std::wstring::npos)
+        ? std::wstring() : path.substr(0, slash + 1);
 
     std::wstring lowered = path;
     for (wchar_t& c : lowered) c = static_cast<wchar_t>(std::towlower(c));

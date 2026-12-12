@@ -38,10 +38,32 @@ struct Part {
     int subsetIndex = -1;
 };
 
+// One glTF image.  Blender can pack the bytes into the GLB (`data`) or leave a
+// relative `uri`; both are kept so the runtime can create a replacement
+// texture without needing the original game archive.
+struct Image {
+    std::string name;
+    std::string uri;            // relative path / data URI (empty if packed)
+    std::string mime;           // image/png, image/jpeg, ...
+    std::vector<uint8_t> data;  // packed bytes (empty for external images)
+};
+
+struct Material {
+    std::string name;
+    // Index into Mesh::images, or -1.  The name is the authoring channel: a
+    // material called `*flooring` asks for the game's live floor texture, and
+    // a material called `wood.bmp` asks for that texture by file name.
+    int image = -1;
+};
+
 struct Mesh {
     // One part per glTF primitive / OBJ material group, with retail-global
     // material indices so DrawSubset(i) can select the matching geometry.
     std::vector<Part> parts;
+    std::vector<Material> materials;
+    std::vector<Image> images;
+    // Directory the model was loaded from, for relative image URIs.
+    std::wstring baseDir;
     float boundsMin[3] = {0, 0, 0};
     float boundsMax[3] = {0, 0, 0};
     bool boundsValid = false;

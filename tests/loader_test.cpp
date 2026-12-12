@@ -112,9 +112,15 @@ std::string BuildJson() {
     j += "\"translation\":[10,20,30],\"scale\":[1,1,1]}],";
     j += "\"meshes\":[{\"name\":\"Quad\",\"primitives\":[";
     j += "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},";
-    j += "\"indices\":4},";
+    j += "\"indices\":4,\"material\":0},";
     j += "{\"attributes\":{\"POSITION\":5,\"NORMAL\":6,\"TEXCOORD_0\":7,\"COLOR_0\":8},";
-    j += "\"indices\":9}]}],";
+    j += "\"indices\":9,\"material\":1}]}],";
+    j += "\"materials\":[{\"name\":\"*flooring\"},";
+    j += "{\"name\":\"wood.bmp\",\"pbrMetallicRoughness\":";
+    j += "{\"baseColorTexture\":{\"index\":0}}}],";
+    j += "\"textures\":[{\"source\":0}],";
+    j += "\"images\":[{\"name\":\"wood.bmp\",";
+    j += "\"uri\":\"data:image/png;base64,AAECAwQ=\"}],";
     j += "\"accessors\":[";
     j += "{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},";
     j += "{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},";
@@ -217,6 +223,27 @@ int main() {
         CheckNear(a.vertices[1].nx, 0.0f, "normal x");
         CheckNear(a.vertices[1].ny, 0.0f, "normal y");
         CheckNear(a.vertices[1].nz, -1.0f, "normal z negated");
+    }
+
+    Check(mesh.materials.size() == 2, "two materials are parsed");
+    if (mesh.materials.size() == 2) {
+        Check(mesh.materials[0].name == "*flooring", "material name preserved");
+        Check(mesh.materials[0].image == -1, "role material has no image");
+        Check(mesh.materials[1].name == "wood.bmp", "texture material name");
+        Check(mesh.materials[1].image == 0, "material points at its image");
+        Check(mesh.parts.size() == 2 && mesh.parts[1].materialIndex == 1,
+              "primitive material index preserved");
+    }
+
+    Check(mesh.images.size() == 1, "image parsed");
+    if (mesh.images.size() == 1) {
+        const rec2::model::Image& img = mesh.images[0];
+        Check(img.name == "wood.bmp", "image name");
+        Check(img.data.size() == 5, "data URI decoded");
+        bool bytesOk = img.data.size() == 5;
+        for (size_t i = 0; bytesOk && i < img.data.size(); ++i)
+            bytesOk = img.data[i] == static_cast<uint8_t>(i);
+        Check(bytesOk, "data URI bytes");
     }
 
     std::remove(path);

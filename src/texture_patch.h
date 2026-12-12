@@ -2,7 +2,9 @@
 
 #include <windows.h>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace rec2 {
 namespace tex {
@@ -30,6 +32,21 @@ FilterClass BoundFilterClass();
 // Asset path LoadImage used for this texture object, or "" if unknown. Lets the
 // model debug log show which retail image a DrawSubset is drawing with.
 std::string TexturePath(void* texture);
+
+// Phase 4 material textures: create a texture from image bytes packed in a
+// .glb (or read from a mod file). `extension` is the lower-case extension
+// including the dot (".png", ".tga", ...); content sniffing covers the common
+// formats when it is empty. The caller owns the result and must release it
+// with ReleaseOwnedTexture().
+void* CreateTextureFromImage(const std::vector<uint8_t>& data,
+                             const std::string& extension);
+void* CreateTextureFromFile(const std::wstring& path);
+void ReleaseOwnedTexture(void* texture);
+
+// True while the engine still holds this retail texture. Material roles record
+// the texture the game binds for a retail subset, and that binding can outlive
+// the screen; check before re-binding it later.
+bool IsLiveTexture(void* texture);
 
 // Called once per presented frame; drives the leak sweep.
 void OnPresent();

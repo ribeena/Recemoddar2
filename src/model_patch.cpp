@@ -13,7 +13,12 @@
 //     meshes share it), forwarding to the original for every mesh we do not
 //     replace;
 //   * when a replaced subset is drawn, upload our vertices/indices once and
-//     draw them with the material/texture the game just bound.
+//     draw them with the material/texture the game just bound;
+//   * draw any extra primitives (new objects, indices past the retail subset
+//     count) once at the last subset, with their own material texture.  A
+//     material name can also ask for the live retail texture by role
+//     (`*flooring`, `*walls`) or subset (`*subsetN`), or for an image by file
+//     name, so added geometry can follow the player's customisation.
 //
 // The replacement is authored in the .x file's own coordinate space (the
 // glTF exporter bakes node transforms the same way the engine does), so the
@@ -32,10 +37,13 @@
 #include <windows.h>
 
 #include <cmath>
+#include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -89,6 +97,7 @@ using DrawIndexedFn = HRESULT (WINAPI*)(void* self, DWORD primType, UINT minInde
 using GetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD* value);
 using SetStateFn   = HRESULT (WINAPI*)(void* self, DWORD state, DWORD value);
 using GetTextureFn = HRESULT (WINAPI*)(void* self, DWORD stage, void** texture);
+using SetTextureFn = HRESULT (WINAPI*)(void* self, DWORD stage, void* texture);
 
 constexpr int kDevSlotCreateVertexBuffer = 23;
 constexpr int kDevSlotCreateIndexBuffer  = 24;
@@ -120,11 +129,30 @@ struct Replacement {
     bool indexByPrimitive = false;
     bool firstDrawLogged = false;
     unsigned drawLogs = 0;
+    // Number of DrawSubset indices the retail model has.  Parts past this are
+    // additions (e.g. a new object in Blender) and are drawn with the last
+    // retail subset, since the engine will never call their index.
+    uint32_t subsetCount = 0;
+    // Textures created from the replacement's own material images, keyed by
+    // material name + image index.  Nullptr entries cache a failed load.
+    std::unordered_map<std::string, void*> textureCache;
+    std::vector<void*> ownedTextures;
+};
+
+// What the game had bound to stage 0 the last time it drew a retail subset.
+// A replacement part that keeps the retail slot inherits this automatically,
+// but added geometry can ask for it by role (`*flooring`) or index
+// (`*subsetN`), which is what makes the player's chosen floor/wallpaper follow
+// a hand-authored object.
+struct SubsetBinding {
+    void* texture = nullptr;
+    std::string path;
 };
 
 std::unordered_map<void*, std::shared_ptr<Replacement>> g_models;
 std::unordered_map<void*, std::wstring> g_meshFiles;  // debug: mesh -> Load3D path
 std::unordered_map<void*, unsigned> g_diagDraws;      // debug: logged subsets per mesh
+std::unordered_map<void*, std::map<DWORD, SubsetBinding>> g_subsetBindings;
 CRITICAL_SECTION g_cs;
 bool g_csInit = false;
 bool g_installed = false;
@@ -155,6 +183,65 @@ std::wstring AnsiToWide(const char* s) {
 bool FileExists(const std::wstring& path) {
     const DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+std::string AsciiLower(std::string s) {
+    for (char& c : s) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return s;
+}
+
+std::string BaseName(std::string path) {
+    for (char& c : path) if (c == '\\') c = '/';
+    const size_t slash = path.find_last_of('/');
+    return (slash == std::string::npos) ? path : path.substr(slash + 1);
+}
+
+std::string ExtLower(const std::string& name) {
+    const size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) return std::string();
+    return AsciiLower(name.substr(dot));
+}
+
+bool LooksLikeImageName(const std::string& name) {
+    const std::string ext = ExtLower(name);
+    return ext == ".bmp" || ext == ".tga" || ext == ".dds" || ext == ".png"
+        || ext == ".jpg" || ext == ".jpeg";
+}
+
+// Materials the exporter writes from the .x keep their generated names.  They
+// mean "this part is still retail" and inherit the live subset texture, so the
+// player's floor/wallpaper swaps keep working.  A name an author typed is an
+// explicit choice and may carry its own image.
+bool IsGeneratedMaterialName(const std::string& name) {
+    const std::string n = AsciiLower(name);
+    return n.empty() || n.compare(0, 10, "material__") == 0
+        || n == "xof_default" || n == "nohit" || n == "material";
+}
+
+bool RoleMatchesPath(const std::string& path, const std::string& role) {
+    std::string p = AsciiLower(path);
+    for (char& c : p) if (c == '\\') c = '/';
+    const std::string base = BaseName(p);
+    if (role == "flooring" || role == "floor") {
+        return p.find("/floor/") != std::string::npos
+            || base.compare(0, 4, "yuka") == 0;
+    }
+    if (role == "walls" || role == "wall" || role == "wallpaper") {
+        return p.find("/wall/") != std::string::npos
+            || base.compare(0, 4, "kabe") == 0;
+    }
+    if (role == "ceiling" || role == "ceil") {
+        return p.find("tenjou") != std::string::npos
+            || p.find("/ceil") != std::string::npos;
+    }
+    if (role == "exterior" || role == "outside") {
+        return p.find("soto") != std::string::npos
+            || base.compare(0, 3, "bg_") == 0
+            || p.find("/sky") != std::string::npos;
+    }
+    return false;
 }
 
 // <exe>\<overrideDir>\<x path with .x replaced by .glb/.gltf/.obj>
@@ -205,6 +292,188 @@ std::string BoundTexturePath() {
         return std::string();
     }
     return tex::TexturePath(texture);
+}
+
+// Record what the game has bound to stage 0 as it draws each retail subset.
+// The game binds the *player's* floor/wallpaper and the current time-of-day
+// backdrop here, so this is the live source a replacement can ask for by role.
+void RecordSubsetBinding(void* mesh, DWORD subset) {
+    auto getTexture = reinterpret_cast<GetTextureFn>(
+        RealDeviceSlot(d3d8::kSlotGetTexture));
+    if (!getTexture) return;
+    void* texture = nullptr;
+    if (FAILED(getTexture(GameDevice(), 0, &texture)) || !texture) return;
+
+    SubsetBinding binding;
+    binding.texture = texture;
+    binding.path = tex::TexturePath(texture);
+
+    EnterCriticalSection(&g_cs);
+    g_subsetBindings[mesh][subset] = std::move(binding);
+    LeaveCriticalSection(&g_cs);
+}
+
+void* BindingTexture(const SubsetBinding& binding) {
+    return (binding.texture && tex::IsLiveTexture(binding.texture))
+        ? binding.texture : nullptr;
+}
+
+void* FindSubsetTexture(void* mesh, int subset) {
+    if (subset < 0) return nullptr;
+    void* result = nullptr;
+    EnterCriticalSection(&g_cs);
+    auto it = g_subsetBindings.find(mesh);
+    if (it != g_subsetBindings.end()) {
+        auto slot = it->second.find(static_cast<DWORD>(subset));
+        if (slot != it->second.end()) result = BindingTexture(slot->second);
+    }
+    LeaveCriticalSection(&g_cs);
+    return result;
+}
+
+void* FindNamedTexture(void* mesh, const std::string& name) {
+    const std::string want = AsciiLower(BaseName(name));
+    if (want.empty()) return nullptr;
+
+    void* result = nullptr;
+    EnterCriticalSection(&g_cs);
+    auto it = g_subsetBindings.find(mesh);
+    if (it != g_subsetBindings.end()) {
+        for (const auto& entry : it->second) {
+            if (AsciiLower(BaseName(entry.second.path)) != want) continue;
+            result = BindingTexture(entry.second);
+            if (result) break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return result;
+}
+
+void* FindRoleTexture(void* mesh, const std::string& role) {
+    void* result = nullptr;
+    EnterCriticalSection(&g_cs);
+    auto it = g_subsetBindings.find(mesh);
+    if (it != g_subsetBindings.end()) {
+        for (const auto& entry : it->second) {
+            if (!RoleMatchesPath(entry.second.path, role)) continue;
+            result = BindingTexture(entry.second);
+            if (result) break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return result;
+}
+
+void* CreateCachedImage(Replacement& rep, const std::string& key,
+                        const std::vector<uint8_t>& data, std::string ext) {
+    auto it = rep.textureCache.find(key);
+    if (it != rep.textureCache.end()) return it->second;
+
+    if (ext.empty()) {
+        const size_t dot = key.find_last_of('.');
+        if (dot != std::string::npos) ext = key.substr(dot);
+    }
+    void* created = tex::CreateTextureFromImage(data, AsciiLower(ext));
+    rep.textureCache[key] = created;
+    if (created) rep.ownedTextures.push_back(created);
+    return created;
+}
+
+void* CreateCachedFile(Replacement& rep, const std::string& key,
+                       const std::wstring& path) {
+    auto it = rep.textureCache.find(key);
+    if (it != rep.textureCache.end()) return it->second;
+
+    void* created = tex::CreateTextureFromFile(path);
+    rep.textureCache[key] = created;
+    if (created) rep.ownedTextures.push_back(created);
+    return created;
+}
+
+std::wstring JoinPath(const std::wstring& dir, const std::string& rel) {
+    std::wstring path = dir + AnsiToWide(rel.c_str());
+    for (wchar_t& c : path) if (c == L'/') c = L'\\';
+    return path;
+}
+
+std::string MimeExtension(const std::string& mime) {
+    if (mime.find("png") != std::string::npos) return ".png";
+    if (mime.find("jpeg") != std::string::npos
+        || mime.find("jpg") != std::string::npos) return ".jpg";
+    if (mime.find("tga") != std::string::npos) return ".tga";
+    if (mime.find("dds") != std::string::npos) return ".dds";
+    if (mime.find("bmp") != std::string::npos) return ".bmp";
+    return std::string();
+}
+
+// Resolve the material's own image, if it has one.  Packed GLB images are
+// decoded directly; external URIs are looked up next to the .glb first, then
+// among the textures the game currently has loaded (so naming a material
+// after a retail file reuses it without shipping a copy).
+void* ResolveMaterialTexture(void* mesh, Replacement& rep,
+                             const model::Material& mat) {
+    const std::string key = mat.name + "|" + std::to_string(mat.image);
+    auto cached = rep.textureCache.find(key);
+    if (cached != rep.textureCache.end()) return cached->second;
+
+    if (mat.image >= 0
+        && static_cast<size_t>(mat.image) < rep.mesh.images.size()) {
+        const model::Image& img = rep.mesh.images[static_cast<size_t>(mat.image)];
+        if (!img.data.empty()) {
+            std::string ext = ExtLower(img.name);
+            if (ext.empty()) ext = MimeExtension(img.mime);
+            return CreateCachedImage(rep, key, img.data, ext);
+        }
+        if (!img.uri.empty()) {
+            if (void* shared = FindNamedTexture(mesh, img.uri)) return shared;
+            const std::wstring path = JoinPath(rep.mesh.baseDir, img.uri);
+            if (FileExists(path)) return CreateCachedFile(rep, key, path);
+            const std::wstring plain =
+                JoinPath(rep.mesh.baseDir, BaseName(img.uri));
+            if (FileExists(plain)) return CreateCachedFile(rep, key, plain);
+            rep.textureCache[key] = nullptr;
+            return nullptr;
+        }
+    }
+
+    // A material named after a texture file and with no image reference: reuse
+    // a retail texture the game already loaded, if the file name matches.
+    if (LooksLikeImageName(mat.name)) {
+        if (void* shared = FindNamedTexture(mesh, mat.name)) return shared;
+        const std::wstring path = JoinPath(rep.mesh.baseDir, mat.name);
+        if (FileExists(path)) return CreateCachedFile(rep, key, path);
+        const std::wstring plain =
+            JoinPath(rep.mesh.baseDir, BaseName(mat.name));
+        if (FileExists(plain)) return CreateCachedFile(rep, key, plain);
+    }
+
+    rep.textureCache[key] = nullptr;
+    return nullptr;
+}
+
+// `*subset1` -> the texture the game binds for retail subset 1.
+// `*flooring` / `*walls` / `*ceiling` / `*exterior` -> the live texture whose
+// retail path belongs to that category.
+void* ResolveStarTexture(void* mesh, const std::string& name) {
+    const std::string n = AsciiLower(name);
+    if (n.compare(0, 7, "*subset") == 0) {
+        return FindSubsetTexture(mesh, std::atoi(n.c_str() + 7));
+    }
+    return FindRoleTexture(mesh, n.substr(1));
+}
+
+// Texture a part should bind, or nullptr to inherit the game's current one.
+void* ChoosePartTexture(void* mesh, Replacement& rep, const Part& part,
+                        bool extra) {
+    if (part.materialIndex >= rep.mesh.materials.size()) return nullptr;
+    const model::Material& mat = rep.mesh.materials[part.materialIndex];
+    if (!mat.name.empty() && mat.name[0] == '*') {
+        return ResolveStarTexture(mesh, mat.name);
+    }
+    if (extra || !IsGeneratedMaterialName(mat.name)) {
+        return ResolveMaterialTexture(mesh, rep, mat);
+    }
+    return nullptr;
 }
 
 void ReleaseResource(void* resource) {
@@ -297,7 +566,7 @@ bool EnsureGpuBuffers(void* device, Replacement& rep, size_t index) {
     return true;
 }
 
-void DrawPart(void* device, GpuPart& gpu, const Part& part) {
+void DrawPart(void* device, GpuPart& gpu, const Part& part, void* texture) {
     auto setFvf = reinterpret_cast<SetFvfFn>(
         RealDeviceSlot(d3d8::kSlotSetVertexShader));
     auto setStream = reinterpret_cast<SetStreamFn>(
@@ -308,6 +577,21 @@ void DrawPart(void* device, GpuPart& gpu, const Part& part) {
         RealDeviceSlot(d3d8::kSlotDrawIndexedPrimitive));
     auto drawUp = reinterpret_cast<DrawUpFn>(
         RealDeviceSlot(d3d8::kSlotDrawPrimitiveUP));
+    auto getTexture = reinterpret_cast<GetTextureFn>(
+        RealDeviceSlot(d3d8::kSlotGetTexture));
+    auto setTexture = reinterpret_cast<SetTextureFn>(
+        RealDeviceSlot(d3d8::kSlotSetTexture));
+
+    // Material-named textures (a custom image, `*subsetN`, or a role) replace
+    // stage 0 for this part only.  With no explicit texture the part inherits
+    // whatever the game bound for the subset, which is what keeps the player's
+    // floor/wallpaper and the time-of-day exterior live.
+    void* previousTexture = nullptr;
+    bool restoreTexture = false;
+    if (texture && setTexture && getTexture
+        && SUCCEEDED(getTexture(device, 0, &previousTexture))) {
+        if (SUCCEEDED(setTexture(device, 0, texture))) restoreTexture = true;
+    }
 
     // Some converted assets contain single-sided planes (window panes, decals)
     // whose authored winding is opposite to the retail subset. Optionally draw
@@ -345,6 +629,7 @@ void DrawPart(void* device, GpuPart& gpu, const Part& part) {
                part.vertices.data(), kStride);
     }
 
+    if (restoreTexture) setTexture(device, 0, previousTexture);
     if (restoreCull) setState(device, d3d8::kRsCullMode, prevCull);
 }
 
@@ -469,6 +754,10 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
         return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
     }
 
+    // Remember the live texture for this retail subset before replacing the
+    // draw; added geometry and `*role` materials resolve against it.
+    RecordSubsetBinding(self, attribId);
+
     if (rep->drawLogs < 60 && Cfg().models.debug) {
         ++rep->drawLogs;
         LogAt(2, "models: DrawSubset(%u) on %ls (parts=%zu)",
@@ -485,16 +774,22 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
         }
     }
 
+    // Parts past the retail subset count are additions (new objects) or
+    // explicit out-of-range mappings.  The engine never calls their index, so
+    // draw them once, at the last retail subset, with their own material.
+    const bool drawExtras = rep->indexByPrimitive && rep->subsetCount > 0
+        && attribId + 1 == rep->subsetCount;
+
     void* device = GameDevice();
-    if (!any || !device) {
-        if (!any) {
-            // No geometry for this material. Either skip (full replacement) or
-            // draw the retail subset (partial replacement).
-            if (Lower(Cfg().models.missingSubsets) == L"original") {
-                return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
-            }
-            return S_OK;
+    if (!any && !drawExtras) {
+        // No geometry for this material. Either skip (full replacement) or
+        // draw the retail subset (partial replacement).
+        if (Lower(Cfg().models.missingSubsets) == L"original") {
+            return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
         }
+        return S_OK;
+    }
+    if (!device) {
         return g_origDrawSubset ? g_origDrawSubset(self, attribId) : S_OK;
     }
 
@@ -502,8 +797,23 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
         const Part& part = rep->mesh.parts[i];
         if (!PartMatches(*rep, part, i, attribId)) continue;
         if (!EnsureGpuBuffers(device, *rep, i)) continue;
-        DrawPart(device, rep->gpu[i], part);
+        DrawPart(device, rep->gpu[i], part,
+                 ChoosePartTexture(self, *rep, part, /*extra=*/false));
         ++g_replacedDraws;
+    }
+
+    if (drawExtras) {
+        for (size_t i = 0; i < rep->mesh.parts.size(); ++i) {
+            const Part& part = rep->mesh.parts[i];
+            const bool extra = part.subsetIndex < 0
+                ? (i >= rep->subsetCount)
+                : (part.subsetIndex >= static_cast<int>(rep->subsetCount));
+            if (!extra) continue;
+            if (!EnsureGpuBuffers(device, *rep, i)) continue;
+            DrawPart(device, rep->gpu[i], part,
+                     ChoosePartTexture(self, *rep, part, /*extra=*/true));
+            ++g_replacedDraws;
+        }
     }
 
     if (!rep->firstDrawLogged) {
@@ -617,9 +927,11 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
     rep->mesh = std::move(loaded);
     rep->gpu.resize(rep->mesh.parts.size());
     rep->indexByPrimitive = (Lower(Cfg().models.indexMode) == L"primitive");
+    rep->subsetCount = subsetCount;
 
     EnterCriticalSection(&g_cs);
     g_models[mesh] = rep;
+    g_subsetBindings.erase(mesh);
     LeaveCriticalSection(&g_cs);
 
     LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets%s)",
@@ -775,8 +1087,12 @@ void Shutdown() {
                 ReleaseResource(gpu.vb);
                 ReleaseResource(gpu.ib);
             }
+            for (void* texture : entry.second->ownedTextures) {
+                tex::ReleaseOwnedTexture(texture);
+            }
         }
         g_models.clear();
+        g_subsetBindings.clear();
         LeaveCriticalSection(&g_cs);
     }
     g_installed = false;
