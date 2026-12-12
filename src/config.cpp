@@ -119,6 +119,7 @@ void LoadConfig(HMODULE self) {
     m.indexMode = ToLower(readString(L"Models", L"IndexMode", L"primitive"));
     m.axis = ToLower(readString(L"Models", L"Axis", L"auto"));
     m.twoSided = readInt(L"Models", L"TwoSided", 0) != 0;
+    m.useEmbeddedTextures = readInt(L"Models", L"UseEmbeddedTextures", 1) != 0;
     m.debug = readInt(L"Models", L"Debug", 0) != 0;
     m.toggleKey = ToLower(readString(L"Models", L"ToggleKey", L""));
 }

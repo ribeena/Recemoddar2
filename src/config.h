@@ -102,6 +102,15 @@ struct ModelsConfig {
     // winding differs from the retail subset; enabling this keeps them visible.
     bool twoSided = false;
 
+    // Use images packed into the .glb (Blender's default). Off treats a packed
+    // image as absent: materials then resolve to a file next to the .glb (the
+    // image's original stem), to an already-loaded retail texture, or to the
+    // live subset texture. This is the "geometry only" mode: the .glb never
+    // ships art, and the game's own textures (including Phase 3 overrides)
+    // keep applying. Parts with no live subset texture and no external image
+    // then inherit whatever the game last bound, so ship the .bmp files too.
+    bool useEmbeddedTextures = true;
+
     // Log every Load3D and the first draw of each replacement.
     bool debug = false;
 

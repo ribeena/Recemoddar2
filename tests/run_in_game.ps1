@@ -41,6 +41,7 @@ param(
     [string]$IndexMode = "primitive",
     [string]$Axis = "auto",
     [int]$TwoSided = 0,
+    [int]$UseEmbeddedTextures = 1,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
     [double]$Strength = 1.0,
@@ -199,6 +200,7 @@ MissingSubsets=$MissingSubsets
 IndexMode=$IndexMode
 Axis=$Axis
 TwoSided=$TwoSided
+UseEmbeddedTextures=$UseEmbeddedTextures
 Debug=$ModelDebug
 ToggleKey=$ModelToggle
 

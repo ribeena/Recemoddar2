@@ -431,20 +431,45 @@ void* ResolveMaterialTexture(void* mesh, Replacement& rep,
     if (mat.image >= 0
         && static_cast<size_t>(mat.image) < rep.mesh.images.size()) {
         const model::Image& img = rep.mesh.images[static_cast<size_t>(mat.image)];
-        if (!img.data.empty()) {
+        // UseEmbeddedTextures=0 treats a packed image as absent: the pixels
+        // are skipped and the material resolves like any external image, so a
+        // geometry-only .glb still picks up the game's own textures.
+        if (!img.data.empty() && Cfg().models.useEmbeddedTextures) {
             std::string ext = ExtLower(img.name);
             if (ext.empty()) ext = MimeExtension(img.mime);
             return CreateCachedImage(rep, key, img.data, ext);
         }
-        if (!img.uri.empty()) {
-            if (reuseRetailNames) {
-                if (void* shared = FindNamedTexture(mesh, img.uri)) return shared;
+        if (!img.uri.empty() || !img.data.empty()) {
+            // Packed images carry the original file name; resolve it the same
+            // way an external URI would: next to the .glb, or as a name.
+            // Blender's packer drops the extension, so try the mime-typed
+            // extension too when the plain name is not on disk.
+            std::vector<std::string> refs;
+            const std::string ref = img.uri.empty() ? img.name : img.uri;
+            if (!ref.empty()) refs.push_back(ref);
+            if (refs.empty() || ExtLower(refs[0]).empty()) {
+                const std::string ext = MimeExtension(img.mime);
+                if (!ext.empty()) {
+                    std::string stem = refs.empty() ? std::string() : refs[0];
+                    const size_t dot = stem.find_last_of('.');
+                    if (dot != std::string::npos) stem = stem.substr(0, dot);
+                    refs.push_back(stem + ext);
+                }
             }
-            const std::wstring path = JoinPath(rep.mesh.baseDir, img.uri);
-            if (FileExists(path)) return CreateCachedFile(rep, key, path);
-            const std::wstring plain =
-                JoinPath(rep.mesh.baseDir, BaseName(img.uri));
-            if (FileExists(plain)) return CreateCachedFile(rep, key, plain);
+            for (const std::string& candidate : refs) {
+                if (reuseRetailNames) {
+                    if (void* shared = FindNamedTexture(mesh, candidate))
+                        return shared;
+                }
+                const std::wstring path =
+                    JoinPath(rep.mesh.baseDir, candidate);
+                if (FileExists(path))
+                    return CreateCachedFile(rep, key, path);
+                const std::wstring plain =
+                    JoinPath(rep.mesh.baseDir, BaseName(candidate));
+                if (FileExists(plain))
+                    return CreateCachedFile(rep, key, plain);
+            }
             rep.textureCache[key] = nullptr;
             return nullptr;
         }

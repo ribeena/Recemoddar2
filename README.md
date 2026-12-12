@@ -197,6 +197,15 @@ engine's models, collision or floor data.
     game's texture for the subset. This is why the retail room keeps following
     the player's customisation with no extra work; rename the material only
     when you want to override a specific part.
+- **Packed images are the default, but optional.** `[Models] UseEmbeddedTextures=0`
+  treats images packed into the `.glb` as absent and resolves each material
+  from a file next to the `.glb` instead (using the image's original name),
+  then an already-loaded retail texture, then the live subset texture. This is
+  the "geometry only" mode: the `.glb` never ships art, the game's own
+  textures (and Phase 3 overrides) keep applying, and a Blender export does
+  not grow by every source image. Caveat: in a dungeon there is no live subset
+  texture and the retail `.bmp` files are not tracked, so the images must be
+  shipped next to the `.glb` — otherwise those subsets inherit stale state.
 - **Lookup:** `mods\xfile\shop\shop_2nd.x` is replaced by
   `mods\xfile\shop\shop_2nd.glb`, `.gltf` or `.obj`, in that order.
 - **Debug:** `[Models] Debug=1` logs each `Load3D`, the mesh pointer, FVF, subset
