@@ -153,13 +153,21 @@ engine's models, collision or floor data.
   (53 in the Day 45 shop, not 22 unique materials), and the exporter writes one
   glTF primitive per entry in the same order. `[Models] IndexMode=primitive`
   (default) maps part *i* to `DrawSubset(i)`; `material` is an escape hatch for
-  assets that really deduplicate per material.
+  assets that really deduplicate per material. A Blender import/export keeps the
+  object names and the per-object primitive order, so the same positional
+  mapping still lines up after a round-trip. Assets from
+  `tools/xfile_to_gltf.py` additionally carry the exact subset index per
+  primitive, which wins when present.
 - **Coordinate space:** glTF is right-handed; retail's `.x` vertex buffer is
   left-handed (and includes the scene's `Frame_World` z-flip). The loader negates
   Z on positions and normals, which makes the replacement bounds match the
-  retail mesh exactly. Retail keeps the authored triangle winding even for
-  mirrored (negative-determinant) frames, so the loader does **not** reverse
-  indices; doing so culls the window, shelves and outside backdrop.
+  retail mesh exactly. A Blender export with **`+Y Up` disabled** holds the
+  retail model rotated -90 degrees about X; `[Models] Axis=auto` (default)
+  detects that by comparing the replacement bounds with the retail mesh and
+  un-rotates it. `y-up`/`z-up` force one interpretation. Retail keeps the
+  authored triangle winding even for mirrored (negative-determinant) frames, so
+  the loader does **not** reverse indices; doing so culls the window, shelves and
+  outside backdrop.
 - **Buffers:** managed vertex/index buffers (created through the real device
   slots) survive `Reset`, with a `DrawIndexedPrimitiveUP` fallback if creation
   fails. The FVF is `0x152` (XYZ, normal, one UV set, diffuse), stride 36.
@@ -182,6 +190,20 @@ customisation/time-of-day swaps; because the replacement is drawn with whatever
 texture the game binds for that subset, Phase 3 overrides of those textures apply
 to the replacement too. Runtime `ToggleKey` hand-back to the original `.x` was
 also verified in the same scene.
+
+A shop exported from Blender (Khronos glTF I/O) after editing the converted
+`.glb` renders the same room; the glTF only has to keep:
+
+- **Materials enabled.** With the exporter's `Materials` option off, Blender
+  writes a single primitive for each multi-material object, so the shop loses 6
+  of its 53 subsets and the positional mapping shifts. The loader warns about
+  this (`N primitives but the retail mesh has M subsets`).
+- **A consistent axis setting.** `+Y Up` on (the default) needs nothing;
+  `Axis=auto` also accepts an export with it off.
+- **16-bit or 32-bit indices.** Blender writes `UNSIGNED_SHORT` indices where the
+  converter writes `UNSIGNED_INT`; both are read as integers (they must not be
+  normalised like colour bytes, or every triangle collapses to index 0).
+  Likewise `COLOR_0` may be float `VEC4` or `VEC3`, or normalised packed bytes.
 
 ## What Phase 1 proves
 
@@ -207,6 +229,20 @@ tests\smoketest.exe bin\Release\d3d8.dll
 Expected: `CreateDevice -> hr=0x00000000`, then `device released`, exit code 0,
 and a log containing `device vtable patched: 25/25 thunks + Reset + CreateTexture`
 and a `Clear` line.
+
+## Loader test
+
+`tests/loader_test.cpp` builds a tiny `.glb` in the Blender style (TRS node, two
+primitives, `UNSIGNED_SHORT` indices, both packed-byte and float `COLOR_0`) and
+checks the parsed vertices, indices and colours. It guards the encodings that
+differ between `xfile_to_gltf.py` and a Blender export:
+
+```bat
+tests\build_loader_test.bat
+tests\loader_test.exe
+```
+
+Expected: `loader test passed`, exit code 0.
 
 ## In-game test
 
@@ -311,6 +347,7 @@ different folder, or set `Enable=0` to disable. For a test run, pass
 | `[Models] OverrideDir` | folder mirroring `.x` paths for `.glb`/`.gltf`/`.obj`, default `mods` |
 | `[Models] MissingSubsets` | `skip` (full replacement) or `original` (keep the retail subset) |
 | `[Models] IndexMode` | `primitive` (default, one subset per material-list entry) or `material` |
+| `[Models] Axis` | `auto` (default, detect against the retail bounds), `y-up`, or `z-up` (Blender `+Y Up` off) |
 | `[Models] TwoSided` | `1` disables culling for replacement draws |
 | `[Models] Debug` | `1` logs `Load3D`, mesh/FVF/subsets, and retail vs replacement bounds |
 | `[Models] ToggleKey` | optional runtime toggle, e.g. `f9` (F10 activates the window menu); empty = off |

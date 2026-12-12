@@ -30,6 +30,7 @@
 
 #include <windows.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
@@ -379,6 +380,19 @@ bool RetailBounds(void* mesh, float outMin[3], float outMax[3], DWORD& count) {
     return true;
 }
 
+// Summed absolute difference between two axis-aligned boxes.  Used to decide
+// which axis interpretation of a replacement lands on the retail mesh's own
+// geometry: only the right one can share its bounds.
+double BoundsDistance(const float* amin, const float* amax,
+                      const float* bmin, const float* bmax) {
+    double d = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        d += std::fabs(static_cast<double>(amin[i]) - static_cast<double>(bmin[i]));
+        d += std::fabs(static_cast<double>(amax[i]) - static_cast<double>(bmax[i]));
+    }
+    return d;
+}
+
 // ---------------------------------------------------------------------------
 // DrawSubset hook
 // ---------------------------------------------------------------------------
@@ -395,6 +409,12 @@ std::shared_ptr<Replacement> FindReplacement(void* mesh) {
 
 bool PartMatches(const Replacement& rep, const Part& part, size_t partIndex,
                  DWORD attribId) {
+    // An explicit subset mapping (written by the exporter into node/primitive
+    // extras) wins over any positional/material heuristic: it is exact and
+    // survives a Blender re-export.
+    if (part.subsetIndex >= 0) {
+        return static_cast<uint32_t>(part.subsetIndex) == attribId;
+    }
     if (rep.indexByPrimitive) {
         return partIndex == static_cast<size_t>(attribId);
     }
@@ -517,9 +537,35 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
 
     model::Mesh loaded;
     std::string error;
-    if (!model::Load(file, loaded, error)) {
+    const std::wstring axisMode = Lower(Cfg().models.axis);
+    bool usedZUp = (axisMode == L"z-up");
+    if (!model::Load(file, loaded, error,
+                     usedZUp ? model::Axis::ZUp : model::Axis::YUp)) {
         LogAt(0, "models: cannot load %ls: %s", file.c_str(), error.c_str());
         return result;
+    }
+
+    // Axis=auto: a Blender export made with "+Y Up" disabled holds the retail
+    // model rotated -90 degrees about X.  Load that interpretation as well and
+    // keep whichever lands on the retail mesh's own bounds; a wrong guess is
+    // otherwise a silently empty-looking scene.
+    if (!usedZUp && axisMode != L"y-up" && loaded.boundsValid) {
+        float rmin[3] = {0, 0, 0}, rmax[3] = {0, 0, 0};
+        DWORD retailVerts = 0;
+        if (RetailBounds(mesh, rmin, rmax, retailVerts)) {
+            model::Mesh alt;
+            std::string altError;
+            if (model::Load(file, alt, altError, model::Axis::ZUp) && alt.boundsValid) {
+                const double yUpDist = BoundsDistance(loaded.boundsMin, loaded.boundsMax,
+                                                      rmin, rmax);
+                const double zUpDist = BoundsDistance(alt.boundsMin, alt.boundsMax,
+                                                      rmin, rmax);
+                if (zUpDist * 2.0 < yUpDist) {
+                    loaded = std::move(alt);
+                    usedZUp = true;
+                }
+            }
+        }
     }
 
     auto rep = std::make_shared<Replacement>();
@@ -532,9 +578,20 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
     g_models[mesh] = rep;
     LeaveCriticalSection(&g_cs);
 
-    LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets)",
+    LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets%s)",
           filename ? filename : "?", file.c_str(), rep->mesh.parts.size(),
-          static_cast<unsigned>(subsetCount));
+          static_cast<unsigned>(subsetCount), usedZUp ? ", z-up axes" : "");
+
+    // Fewer primitives than retail subsets means the export lost the
+    // per-material split: Blender writes a single primitive for a
+    // multi-material object when "Materials" is disabled.  Positional mapping
+    // then shifts every later subset, so say so instead of failing quietly.
+    if (rep->mesh.parts.size() < subsetCount) {
+        LogAt(1, "models: warning: %ls has %zu primitives but the retail mesh has "
+                 "%u subsets - export from Blender with Materials enabled",
+              file.c_str(), rep->mesh.parts.size(),
+              static_cast<unsigned>(subsetCount));
+    }
 
     if (Cfg().models.debug && rep->mesh.boundsValid) {
         float rmin[3] = {0, 0, 0}, rmax[3] = {0, 0, 0};

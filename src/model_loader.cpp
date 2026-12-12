@@ -88,9 +88,13 @@ const JsonValue* Field(const JsonValue& v, const char* key) {
 
 // Reads one accessor into `components` floats per element. Integer components
 // are normalised to 0..1, matching the glTF `normalized` behaviour (the
-// converter writes COLOR_0 as normalised ubyte for compactness).
+// converter writes COLOR_0 as normalised ubyte for compactness).  Indices must
+// pass normalize=false: they are integer identifiers, and scaling a 16-bit
+// index by 1/65535 (as Blender's export needs for colours) collapses every
+// triangle to (0,0,0).
 bool ReadAccessor(const JsonValue& root, const std::string& buffer, int index,
-                  int components, std::vector<float>& out, std::string& error) {
+                  int components, std::vector<float>& out, std::string& error,
+                  bool normalize = true) {
     const JsonValue* accessors = Field(root, "accessors");
     const JsonValue* views = Field(root, "bufferViews");
     if (!accessors || !views || accessors->type != JsonValue::Array
@@ -152,7 +156,7 @@ bool ReadAccessor(const JsonValue& root, const std::string& buffer, int index,
         error = "unsupported accessor component type";
         return false;
     }
-    const bool normalized = componentType != 5126;
+    const bool normalized = normalize && componentType != 5126;
 
     const JsonValue* countV = Field(acc, "count");
     if (!countV || countV->type != JsonValue::Number) {
@@ -265,7 +269,8 @@ uint32_t ToD3DColor(float r, float g, float b) {
 
 void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                      int nodeIndex, const DirectX::XMMATRIX& parent,
-                     Mesh& mesh, std::string& error, bool& failed) {
+                     Mesh& mesh, std::string& error, bool& failed,
+                     Axis axis) {
     using namespace DirectX;
     const JsonValue* nodes = Field(root, "nodes");
     const JsonValue* meshes = Field(root, "meshes");
@@ -293,11 +298,38 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                         nodeName = nm->stringValue;
                     }
 
+                    // The exporter records the retail subset index where this
+                    // mesh's primitives begin.  It survives Blender round-trips
+                    // (object custom properties), so a Blender-exported shop
+                    // maps to the right DrawSubset even when the meshes are
+                    // split/collapsed differently.  Each primitive in this mesh
+                    // gets a successive subset index.
+                    int nodeSubsetStart = -1;
+                    if (const JsonValue* ex = Field(node, "extras");
+                        ex && ex->type == JsonValue::Object) {
+                        if (const JsonValue* ss = Field(*ex, "subsetStart");
+                            ss && ss->type == JsonValue::Number) {
+                            nodeSubsetStart = static_cast<int>(ss->numberValue);
+                        }
+                    }
+                    int primSubset = nodeSubsetStart;
+
                     for (const JsonValue& prim : prims->arrayValue) {
                         const JsonValue* mode = Field(prim, "mode");
                         if (mode && mode->type == JsonValue::Number
                             && static_cast<int>(mode->numberValue) != 4) {
                             continue;  // only triangles
+                        }
+
+                        // Primitive-level override of the subset index (a
+                        // Blender re-export may place it here instead of on
+                        // the node).  Otherwise advance the node's start.
+                        if (const JsonValue* ex = Field(prim, "extras");
+                            ex && ex->type == JsonValue::Object) {
+                            if (const JsonValue* ss = Field(*ex, "subsetStart");
+                                ss && ss->type == JsonValue::Number) {
+                                primSubset = static_cast<int>(ss->numberValue);
+                            }
                         }
 
                         const JsonValue* attrs = Field(prim, "attributes");
@@ -336,6 +368,8 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
 
                         Part part;
                         part.name = nodeName;
+                        part.subsetIndex = (primSubset >= 0) ? primSubset : -1;
+                        if (primSubset >= 0) ++primSubset;
                         if (const JsonValue* mat = Field(prim, "material");
                             mat && mat->type == JsonValue::Number) {
                             part.materialIndex = static_cast<uint32_t>(mat->numberValue);
@@ -346,7 +380,7 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                         if (idxV && idxV->type == JsonValue::Number) {
                             if (!ReadAccessor(root, buffer,
                                               static_cast<int>(idxV->numberValue),
-                                              1, indices, error)) {
+                                              1, indices, error, /*normalize=*/false)) {
                                 failed = true;
                                 return;
                             }
@@ -362,11 +396,19 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                         }
 
                         part.vertices.resize(nverts);
+                        // A Blender Z-up export stores the model rotated by
+                        // R = (x, -z, y).  Applying R^-1 = (x, z, -y) before the
+                        // retail Z negation restores the Y-up retail space.
+                        const bool zUp = (axis == Axis::ZUp);
                         for (size_t i = 0; i < nverts; ++i) {
                             XMVECTOR p = XMVectorSet(positions[i * 3],
                                                      positions[i * 3 + 1],
                                                      positions[i * 3 + 2], 1.0f);
                             p = XMVector3TransformCoord(p, world);
+                            if (zUp) {
+                                p = XMVectorSet(XMVectorGetX(p), XMVectorGetZ(p),
+                                                -XMVectorGetY(p), 1.0f);
+                            }
                             XMFLOAT3 pos;
                             XMStoreFloat3(&pos, p);
                             pos.z = -pos.z;  // right-handed -> retail left-handed
@@ -380,6 +422,10 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
                                                          normals[i * 3 + 1],
                                                          normals[i * 3 + 2], 0.0f);
                                 n = XMVector3TransformNormal(n, world);
+                                if (zUp) {
+                                    n = XMVectorSet(XMVectorGetX(n), XMVectorGetZ(n),
+                                                    -XMVectorGetY(n), 0.0f);
+                                }
                                 XMFLOAT3 nrm;
                                 XMStoreFloat3(&nrm, XMVector3Normalize(n));
                                 v.nx = nrm.x; v.ny = nrm.y; v.nz = -nrm.z;
@@ -427,14 +473,14 @@ void CollectGltfNode(const JsonValue& root, const std::string& buffer,
         for (const JsonValue& c : children->arrayValue) {
             if (c.type == JsonValue::Number) {
                 CollectGltfNode(root, buffer, static_cast<int>(c.numberValue),
-                                world, mesh, error, failed);
+                                world, mesh, error, failed, axis);
                 if (failed) return;
             }
         }
     }
 }
 
-bool LoadGltf(const std::wstring& path, Mesh& mesh, std::string& error) {
+bool LoadGltf(const std::wstring& path, Mesh& mesh, std::string& error, Axis axis) {
     std::string bytes;
     if (!ReadWholeFile(path, bytes)) {
         error = "cannot open file";
@@ -508,7 +554,7 @@ bool LoadGltf(const std::wstring& path, Mesh& mesh, std::string& error) {
     // retail vertex space.  (Negating one axis does not change which faces the
     // retail cull mode keeps, so the source winding is preserved.)
     for (int r : roots) {
-        CollectGltfNode(root, buffer, r, DirectX::XMMatrixIdentity(), mesh, error, failed);
+        CollectGltfNode(root, buffer, r, DirectX::XMMatrixIdentity(), mesh, error, failed, axis);
         if (failed) return false;
     }
     if (mesh.parts.empty()) {
@@ -553,7 +599,7 @@ int ResolveIndex(int value, size_t count) {
     return -1;
 }
 
-bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error) {
+bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error, Axis axis) {
     std::ifstream f(path.c_str());
     if (!f) {
         error = "cannot open file";
@@ -575,6 +621,11 @@ bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error) {
         if (tag == "v") {
             float x = 0, y = 0, z = 0;
             ls >> x >> y >> z;
+            if (axis == Axis::ZUp) {  // Blender Z-up -> Y-up
+                const float ny = -z;
+                z = y;
+                y = ny;
+            }
             // OBJ is right-handed like glTF; retail's .x space is left-handed.
             z = -z;
             positions.push_back(x); positions.push_back(y); positions.push_back(z);
@@ -582,6 +633,11 @@ bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error) {
         } else if (tag == "vn") {
             float x = 0, y = 0, z = 0;
             ls >> x >> y >> z;
+            if (axis == Axis::ZUp) {
+                const float ny = -z;
+                z = y;
+                y = ny;
+            }
             normals.push_back(x); normals.push_back(y); normals.push_back(-z);
         } else if (tag == "vt") {
             float u = 0, v = 0;
@@ -650,7 +706,7 @@ bool LoadObj(const std::wstring& path, Mesh& mesh, std::string& error) {
 
 } // namespace
 
-bool Load(const std::wstring& path, Mesh& mesh, std::string& error) {
+bool Load(const std::wstring& path, Mesh& mesh, std::string& error, Axis axis) {
     mesh = Mesh{};
     error.clear();
 
@@ -659,8 +715,8 @@ bool Load(const std::wstring& path, Mesh& mesh, std::string& error) {
 
     const bool obj = lowered.size() >= 4 &&
         lowered.compare(lowered.size() - 4, 4, L".obj") == 0;
-    if (obj) return LoadObj(path, mesh, error);
-    return LoadGltf(path, mesh, error);
+    if (obj) return LoadObj(path, mesh, error, axis);
+    return LoadGltf(path, mesh, error, axis);
 }
 
 } // namespace model

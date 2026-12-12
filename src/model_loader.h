@@ -31,6 +31,11 @@ struct Part {
     std::vector<uint32_t> indices;
     uint32_t materialIndex = 0;
     std::string name;
+    // Retail DrawSubset index this part replaces.  -1 = unknown (match by
+    // position/material).  Populated from the node's `extras.subsetStart`
+    // when the exporter (or a Blender re-export that preserves custom
+    // properties) wrote it.
+    int subsetIndex = -1;
 };
 
 struct Mesh {
@@ -42,8 +47,17 @@ struct Mesh {
     bool boundsValid = false;
 };
 
+// Coordinate axes the replacement was authored in.
+//   yUp = a standard glTF export (Blender's "+Y Up" option enabled, the
+//         default).  The loader only negates Z to reach the retail space.
+//   zUp = Blender's own Z-up axes (the glTF exporter's "+Y Up" disabled).
+//         Such a file is the Y-up model rotated -90 degrees about X, so the
+//         loader first rotates the world position back before the Z negation.
+enum class Axis { YUp, ZUp };
+
 // Loads .glb / .gltf / .obj. Returns false and fills `error` on failure.
-bool Load(const std::wstring& path, Mesh& mesh, std::string& error);
+bool Load(const std::wstring& path, Mesh& mesh, std::string& error,
+          Axis axis = Axis::YUp);
 
 } // namespace model
 } // namespace rec2

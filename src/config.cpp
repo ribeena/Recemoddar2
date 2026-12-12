@@ -117,6 +117,7 @@ void LoadConfig(HMODULE self) {
     m.overrideDir = readString(L"Models", L"OverrideDir", L"mods");
     m.missingSubsets = ToLower(readString(L"Models", L"MissingSubsets", L"skip"));
     m.indexMode = ToLower(readString(L"Models", L"IndexMode", L"primitive"));
+    m.axis = ToLower(readString(L"Models", L"Axis", L"auto"));
     m.twoSided = readInt(L"Models", L"TwoSided", 0) != 0;
     m.debug = readInt(L"Models", L"Debug", 0) != 0;
     m.toggleKey = ToLower(readString(L"Models", L"ToggleKey", L""));

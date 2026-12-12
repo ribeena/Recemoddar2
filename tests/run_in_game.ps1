@@ -39,6 +39,7 @@ param(
     [string]$ModelToggle = "",
     [string]$MissingSubsets = "skip",
     [string]$IndexMode = "primitive",
+    [string]$Axis = "auto",
     [int]$TwoSided = 0,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
@@ -196,6 +197,7 @@ Enable=$Models
 OverrideDir=mods
 MissingSubsets=$MissingSubsets
 IndexMode=$IndexMode
+Axis=$Axis
 TwoSided=$TwoSided
 Debug=$ModelDebug
 ToggleKey=$ModelToggle

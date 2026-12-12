@@ -90,6 +90,13 @@ struct ModelsConfig {
     //               deduplicated per material; not what retail's loader does)
     std::wstring indexMode = L"primitive";
 
+    // Axes the replacement was authored in.
+    //   auto  = pick whichever interpretation lands on the retail mesh bounds
+    //   y-up  = standard glTF (Blender's "+Y Up" export option enabled)
+    //   z-up  = Blender's own Z-up axes ("+Y Up" disabled). The loader
+    //           un-rotates the model before the retail conversion.
+    std::wstring axis = L"auto";
+
     // Draw replacement parts with backface culling disabled. Some converted
     // assets contain single-sided planes (windows, decals) whose authored
     // winding differs from the retail subset; enabling this keeps them visible.
