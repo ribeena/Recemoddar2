@@ -1,0 +1,75 @@
+#pragma once
+
+// Phase 5: character-sprite atlas overlay.
+//
+// The retail sprite emitter (0x45A56F) turns (character slot, animation block,
+// line) into a frame number F and then draws the frame from formdata.bin +
+// bmp/chr/chrNN.bmp.  `tools/chr_unpack.py` already converts each sheet into a
+// legible atlas PNG + JSON manifest (extracted/chr_atlas/, or a modder's
+// overrides/chr/chrNN.png + .json), and the manifest's per-frame `fragments`
+// keep the same part ids / source tiles / destination rects the retail emitter
+// expects - so an atlas frame needs no re-derivation of the packing math.
+//
+// This module loads that pair at runtime (keyed by character slot) and answers
+// "does this slot have an atlas, and what are frame F's fragments?"  The
+// emitter hook in sprite_patch.cpp consults it: when a frame has atlas
+// fragments it draws from the atlas instead of formdata, and for appended
+// frames (ids the retail .idx never references) it supplies the geometry that
+// formdata has no data for.
+//
+// The atlas pair is a modder's *authoring surface*, never a rebuild: a PNG +
+// JSON next to the exe overrides the packed retail sheet for that character.
+
+#include <map>
+#include <string>
+#include <vector>
+
+namespace rec2 {
+namespace sprite {
+
+struct Fragment {
+    int tile = 0;       // source tile index on the atlas sheet (32-px grid)
+    int part = 0;       // destination cell in the frame's cell grid
+    int src[4] = {0, 0, 0, 0};   // source rect [x, y, w, h] in the atlas
+    int dst[4] = {0, 0, 0, 0};   // destination rect inside the cell [x, y, w, h]
+};
+
+struct Frame {
+    int frame = -1;
+    int atlas[4] = {0, 0, 0, 0};      // composed rect in the atlas [x, y, w, h]
+    int cellOffset[2] = {0, 0};       // where the rect sits inside the cell
+    bool flip = false;                // mirrored draw (retail mirrors facing)
+    std::vector<Fragment> fragments;  // the packing, same shape as formdata
+};
+
+// One character slot's atlas (chr00..chr67).
+struct Atlas {
+    // Sheet dimensions and cell size from the manifest header.  Used to decode
+    // part ids the way the retail emitter does (col/row in the tile grid).
+    int sheetW = 0;
+    int sheetH = 0;
+    int cellW = 0;    // cell width  (128 for recette.idx)
+    int cellH = 0;
+    int frontColumn = 0;
+    std::map<int, Frame> frames;   // frame id -> composed frame
+    bool valid = false;
+};
+
+// Returns the atlas for a character slot, loading and caching it from
+// `<exe>\overrides\chr\chr%02d.png` + `chr%02d.json` (the authoring pair), or
+// `<exe>\chr_atlas\...` as a fallback.  Nullptr when neither exists or the
+// manifest fails to parse.
+const Atlas* AtlasForSlot(int slot);
+
+// True when a slot has a usable atlas (so the emitter hook can defer to it).
+bool HasAtlas(int slot);
+
+// Parses a manifest file directly into an Atlas (used by tests/tooling; does
+// not touch the slot cache).  Returns false and fills `error` on failure.
+bool LoadManifestFile(const std::wstring& path, Atlas& out, std::string& error);
+
+// Clears the cache (called when the mod config changes at runtime).
+void ClearCache();
+
+}  // namespace sprite
+}  // namespace rec2

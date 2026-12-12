@@ -81,6 +81,7 @@
   </ItemDefinitionGroup>
 
   <ItemGroup>
+    <ClCompile Include="src\chr_atlas.cpp" />
     <ClCompile Include="src\config.cpp" />
     <ClCompile Include="src\device_hooks.cpp" />
     <ClCompile Include="src\dllmain.cpp" />
@@ -94,6 +95,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ClInclude Include="src\chr_atlas.h" />
     <ClInclude Include="src\config.h" />
     <ClInclude Include="src\d3d8_min.h" />
     <ClInclude Include="src\device_hooks.h" />
