@@ -93,19 +93,40 @@ struct OverrideImage {
 };
 std::map<std::string, OverrideImage> g_overrideImages;
 
-OverrideImage& LoadOverrideImage(const std::string& name, int cellW, int cellH) {
-    auto it = g_overrideImages.find(name);
+OverrideImage& LoadOverrideImage(const FrameOverride& ov, int cellW, int cellH) {
+    // One image may be shared by several cells; the key colour is part of the
+    // cache identity so a changed key is not silently reused.
+    std::string cacheKey = ov.image;
+    if (ov.hasKey) {
+        cacheKey += "|key:";
+        for (int i = 0; i < 3; ++i) {
+            cacheKey += std::to_string(ov.key[i]);
+            if (i < 2) cacheKey += ',';
+        }
+    }
+    auto it = g_overrideImages.find(cacheKey);
     if (it != g_overrideImages.end()) return it->second;
-    OverrideImage& oi = g_overrideImages[name];
+    OverrideImage& oi = g_overrideImages[cacheKey];
     oi.tried = true;
     oi.cellW = cellW;
     oi.cellH = cellH;
 
-    std::wstring path = ExeDir() + L"\\overrides\\chr\\" + std::wstring(name.begin(), name.end());
+    std::wstring name(ov.image.begin(), ov.image.end());
+    std::wstring path = ExeDir() + L"\\overrides\\chr\\" + name;
     if (!tex::DecodeImageFile(path, oi.w, oi.h, oi.rgba)) {
-        path = ExeDir() + L"\\mods\\bmp\\chr\\" + std::wstring(name.begin(), name.end());
+        path = ExeDir() + L"\\mods\\bmp\\chr\\" + name;
         if (!tex::DecodeImageFile(path, oi.w, oi.h, oi.rgba)) {
             oi.rgba.clear();
+        }
+    }
+    // Key the requested background colour to transparent (a lossy re-save may
+    // have flattened alpha onto a solid colour).
+    if (ov.hasKey && !oi.rgba.empty()) {
+        for (size_t i = 0; i + 3 < oi.rgba.size(); i += 4) {
+            if (oi.rgba[i + 0] == ov.key[0] && oi.rgba[i + 1] == ov.key[1]
+                && oi.rgba[i + 2] == ov.key[2]) {
+                oi.rgba[i + 3] = 0;
+            }
         }
     }
     return oi;
@@ -175,7 +196,7 @@ void* BuildSlotSheet(int slot) {
         int ovX = 0, ovY = 0;
         auto ov = atlas->overrides.find(kv.first);
         if (ov != atlas->overrides.end()) {
-            OverrideImage& img = LoadOverrideImage(ov->second.image, cellW, cellH);
+            OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
             int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
             if (!img.rgba.empty()
                 && OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {

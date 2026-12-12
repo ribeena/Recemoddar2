@@ -49,6 +49,10 @@ struct Frame {
 struct FrameOverride {
     std::string image;   // file name, resolved next to the atlas
     int cell = 0;        // 0-based cell index in the image strip
+    // Optional background colour to key to transparent (e.g. a flatten-to-
+    // white re-save).  hasKey=false leaves the image's own alpha alone.
+    bool hasKey = false;
+    int key[3] = {0, 0, 0};
 };
 
 // One character slot's atlas (chr00..chr67).

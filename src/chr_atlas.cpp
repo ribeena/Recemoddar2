@@ -144,6 +144,13 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
             FrameOverride fo;
             fo.image = kv.second.string("image", "");
             fo.cell = static_cast<int>(kv.second.num("cell", 0));
+            if (const JsonValue* key = kv.second.find("key");
+                key && key->type == JsonValue::Array && key->arrayValue.size() >= 3) {
+                fo.hasKey = true;
+                for (int i = 0; i < 3; ++i) {
+                    fo.key[i] = static_cast<int>(key->arrayValue[static_cast<size_t>(i)].numberValue);
+                }
+            }
             if (!fo.image.empty() && fo.cell >= 0) out.overrides[id] = fo;
         }
     }
