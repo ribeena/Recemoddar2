@@ -24,6 +24,7 @@
 #include "log.h"
 #include "proxy.h"
 #include "runtime_patch.h"
+#include "sprite_patch.h"
 
 #include <windows.h>
 #include <wincodec.h>
@@ -866,6 +867,30 @@ void* CreateTextureFromFile(const std::wstring& path) {
     return CreateTextureFromImage(bytes, WideToAnsi(ext));
 }
 
+void* CreateTextureFromRgba(int width, int height, const uint8_t* rgba) {
+    if (!rgba || width <= 0 || height <= 0) return nullptr;
+    Decoded decoded;
+    decoded.width = width;
+    decoded.height = height;
+    decoded.format = d3d8::kFmtA8R8G8B8;
+    decoded.compressed = false;
+    decoded.pixels.assign(rgba, rgba + static_cast<size_t>(width) * height * 4);
+    return CreateTextureFromDecoded(GameDevice(), decoded);
+}
+
+bool DecodeImageFile(const std::wstring& path, int& width, int& height,
+                     std::vector<uint8_t>& rgba) {
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(path, bytes)) return false;
+    Decoded decoded;
+    if (!DecodeBytes("", bytes, decoded)) return false;
+    if (decoded.compressed) return false;  // atlas sheets are RGBA8
+    width = decoded.width;
+    height = decoded.height;
+    rgba = std::move(decoded.pixels);
+    return true;
+}
+
 void ReleaseOwnedTexture(void* texture) { ReleaseTexture(texture); }
 
 bool Install() {
@@ -943,6 +968,24 @@ void BeforeSetTexture(DWORD* frame) {
         auto ct = g_class.find(texture);
         if (ct != g_class.end()) cls = ct->second;
         LeaveCriticalSection(&g_cs);
+    }
+
+    // Phase 5: when a character-sprite atlas frame is active and the texture
+    // being bound is that slot's retail chr sheet, bind the rebuilt
+    // retail-order sheet instead (the atlas pixels in retail's layout).
+    if (sprite::ActiveSlot() >= 0) {
+        const std::string path = TexturePath(texture);
+        // bmp/chr/chrNN.bmp where NN == the active slot.
+        char want[16];
+        std::snprintf(want, sizeof(want), "chr%02d.bmp", sprite::ActiveSlot());
+        if (!path.empty() && path.find("bmp/chr/") != std::string::npos
+            && path.find(want) != std::string::npos) {
+            if (void* sheet = sprite::ActiveSheet()) {
+                frame[3] = reinterpret_cast<DWORD>(sheet);
+                texture = sheet;
+                cls = FilterClass::Character;
+            }
+        }
     }
 
     if (frame[2] == 0) g_boundClass = cls;

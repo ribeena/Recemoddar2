@@ -31,5 +31,12 @@ bool Enabled();
 // Debug: how many frames were drawn through the atlas twin.
 unsigned long long AtlasFramesDrawn();
 
+// The rebuilt retail-order sheet for the active atlas frame (or nullptr).
+// Consulted by the Phase 3 SetTexture seam to substitute the atlas pixels.
+void* ActiveSheet();
+
+// The active character slot, or -1.
+int ActiveSlot();
+
 }  // namespace sprite
 }  // namespace rec2

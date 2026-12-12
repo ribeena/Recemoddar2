@@ -109,6 +109,8 @@ int main(int argc, char** argv) {
     Check(a->frontColumn == 1, "front_column 1");
     Check(a->sheetW == 960 && a->sheetH == 480,
           "atlas dims come from atlas_grid.size (960x480), not retail sheet_size");
+    Check(a->retailW == 512 && a->retailH == 1024,
+          "retail sheet dims kept from sheet_size (512x1024)");
     Check(a->frames.size() == 2, "two frames parsed");
 
     const rec2::sprite::Frame* f16 = nullptr;

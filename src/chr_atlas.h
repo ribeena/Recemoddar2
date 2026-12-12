@@ -44,11 +44,13 @@ struct Frame {
 
 // One character slot's atlas (chr00..chr67).
 struct Atlas {
-    // The atlas PNG dimensions and the frame cell size, from the manifest.
-    // `sheetW/sheetH` are the ATLAS PNG's pixels (atlas_grid.size), not the
-    // retail sheet (sheet_size) - the src rects live in atlas space.
-    int sheetW = 0;
-    int sheetH = 0;
+    // The atlas PNG dimensions (atlas_grid.size) - the src rects live in this
+    // space.  `retailW/retailH` are the RETAIL sheet dims (sheet_size) - the
+    // repack target, so retail's own UV math is unchanged.
+    int sheetW = 0;    // atlas PNG width
+    int sheetH = 0;    // atlas PNG height
+    int retailW = 0;   // retail sheet width  (512 for chr00)
+    int retailH = 0;   // retail sheet height (1024 for chr00)
     int cellW = 0;    // cell width  (128 for recette.idx)
     int cellH = 0;
     int frontColumn = 0;

@@ -87,8 +87,8 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
     out.cellH = static_cast<int>(cell->arrayValue[1].numberValue);
     // The atlas PNG dimensions.  `sheet_size` is the RETAIL sheet (512x1024 for
     // chr00); the atlas PNG the modder ships is `atlas_grid.size` (960x480),
-    // and the src rects are in THAT space.  The UV override must divide by the
-    // atlas dims, so prefer atlas_grid.size and fall back to sheet_size.
+    // and the src rects are in THAT space.  Keep both: the repack builds a
+    // retail-order sheet sized `sheet_size` from pixels in atlas_grid.size.
     const JsonValue* grid = root.find("atlas_grid");
     const JsonValue* size = (grid && grid->type == JsonValue::Object)
         ? grid->find("size") : nullptr;
@@ -97,10 +97,13 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
         out.sheetH = static_cast<int>(size->arrayValue[1].numberValue);
     }
     const JsonValue* sheet = root.find("sheet_size");
-    if ((!out.sheetW || !out.sheetH) && sheet && sheet->type == JsonValue::Array
-        && sheet->arrayValue.size() >= 2) {
-        out.sheetW = static_cast<int>(sheet->arrayValue[0].numberValue);
-        out.sheetH = static_cast<int>(sheet->arrayValue[1].numberValue);
+    if (sheet && sheet->type == JsonValue::Array && sheet->arrayValue.size() >= 2) {
+        out.retailW = static_cast<int>(sheet->arrayValue[0].numberValue);
+        out.retailH = static_cast<int>(sheet->arrayValue[1].numberValue);
+        if (!out.sheetW || !out.sheetH) {
+            out.sheetW = out.retailW;
+            out.sheetH = out.retailH;
+        }
     }
     out.frontColumn = static_cast<int>(root.num("front_column", 0));
 

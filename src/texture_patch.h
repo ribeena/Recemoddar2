@@ -43,6 +43,16 @@ void* CreateTextureFromImage(const std::vector<uint8_t>& data,
 void* CreateTextureFromFile(const std::wstring& path);
 void ReleaseOwnedTexture(void* texture);
 
+// Create a MANAGED texture from raw RGBA8 pixels (top-down, tight rows).
+// The caller owns the result and must release it with ReleaseOwnedTexture.
+void* CreateTextureFromRgba(int width, int height, const uint8_t* rgba);
+
+// Decode an image file to RGBA8, top-down, tight rows.  Returns false for an
+// unsupported or unreadable file.  Used by the sprite atlas to build
+// retail-order per-frame sheets from the atlas PNG's pixels.
+bool DecodeImageFile(const std::wstring& path, int& width, int& height,
+                     std::vector<uint8_t>& rgba);
+
 // True while the engine still holds this retail texture. Material roles record
 // the texture the game binds for a retail subset, and that binding can outlive
 // the screen; check before re-binding it later.
