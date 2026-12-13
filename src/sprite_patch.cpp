@@ -118,18 +118,18 @@ int SlotExtent(const uint8_t* fd, uint32_t V) {
 uint8_t* g_patchedFormdata = nullptr;
 bool g_formdataTried = false;
 
-// The full 3x3 cell list for a 96x96 override art in a cellW cell grid:
-// part = row * (cellW/32) + col, row-major over the 3x3 tiles.
-std::vector<uint16_t> FullCellList(int cellW) {
-    const int c32 = (cellW > 0 ? cellW : 128) / 32;
-    std::vector<uint16_t> parts;
-    for (int row = 0; row < 3; ++row) {
-        for (int col = 0; col < 3; ++col) {
-            parts.push_back(static_cast<uint16_t>(row * c32 + col));
-        }
-    }
-    return parts;
-}
+// One override frame's layout: where the art sits in the cell (ovX/ovY) and
+// which 32x32 cells it occupies, in row-major order.  Derived once and shared
+// by the formdata patch (parts list) and the sheet build (tile placement).
+struct OverrideLayout {
+    int ovX = 0, ovY = 0;
+    int cellW = 128, cellH = 128;
+    std::vector<std::pair<int, int>> cells;   // (col, row)
+};
+std::map<std::pair<int, int>, OverrideLayout> g_overrideLayout;
+
+// Defined after OverrideCellBbox (it needs the override image helpers).
+const OverrideLayout* GetOverrideLayout(int slot, int frame, const Atlas* atlas);
 
 using MallocFn = void* (__cdecl*)(size_t);
 
@@ -183,7 +183,13 @@ bool EnsureFormdataPatched() {
             std::vector<uint16_t> parts;
             auto ov = atlas->overrides.find(F);
             if (ov != atlas->overrides.end()) {
-                parts = FullCellList(atlas->cellW);
+                const OverrideLayout* lo = GetOverrideLayout(slot, F, atlas);
+                const int c32 = atlas->cellW > 0 ? atlas->cellW / 32 : 4;
+                if (lo) {
+                    for (const auto& cell : lo->cells) {
+                        parts.push_back(static_cast<uint16_t>(cell.second * c32 + cell.first));
+                    }
+                }
                 PutBe16(buf + newV + 0x400 + 2 * F,
                         static_cast<uint16_t>(parts.size()));
             } else {
@@ -323,6 +329,63 @@ bool OverrideCellBbox(const OverrideImage& oi, int cell, int& x0, int& y0,
     return x1 >= 0;
 }
 
+// Computes (and caches) the layout for one override frame: align the art
+// cell's bbox bottom-centre on the frame's composed rect, then list every
+// 32x32 cell that contains non-transparent art (row-major).
+const OverrideLayout* GetOverrideLayout(int slot, int frame, const Atlas* atlas) {
+    const auto key = std::make_pair(slot, frame);
+    auto cached = g_overrideLayout.find(key);
+    if (cached != g_overrideLayout.end()) return &cached->second;
+
+    auto fit = atlas->frames.find(frame);
+    auto ov = atlas->overrides.find(frame);
+    if (fit == atlas->frames.end() || ov == atlas->overrides.end()) return nullptr;
+    const Frame& f = fit->second;
+
+    const int cellW = atlas->cellW > 0 ? atlas->cellW : 128;
+    const int cellH = atlas->cellH > 0 ? atlas->cellH : 128;
+    OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
+    int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
+    if (img.rgba.empty()
+        || !OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
+        return nullptr;
+    }
+
+    OverrideLayout lo;
+    lo.cellW = cellW;
+    lo.cellH = cellH;
+    lo.ovX = (f.cellOffset[0] + f.atlas[2] / 2) - (bx0 + bx1) / 2;
+    lo.ovY = (f.cellOffset[1] + f.atlas[3]) - by1;
+
+    const int c32 = cellW / 32;
+    const int r32 = cellH / 32;
+    const int cols2 = img.w / img.cellW;
+    const int ox = (ov->second.cell % (cols2 > 0 ? cols2 : 1)) * img.cellW;
+    const int oy = (ov->second.cell / (cols2 > 0 ? cols2 : 1)) * img.cellH;
+    for (int row = 0; row < r32; ++row) {
+        for (int col = 0; col < c32; ++col) {
+            bool any = false;
+            for (int yy = 0; yy < 32 && !any; ++yy) {
+                const int sy = (row * 32 + yy) - lo.ovY;
+                if (sy < 0 || sy >= img.cellH) continue;
+                for (int xx = 0; xx < 32; ++xx) {
+                    const int sx = (col * 32 + xx) - lo.ovX;
+                    if (sx < 0 || sx >= img.cellW) continue;
+                    const size_t si =
+                        (static_cast<size_t>(oy + sy) * img.w + ox + sx) * 4;
+                    if (si + 3 < img.rgba.size() && img.rgba[si + 3] != 0) {
+                        any = true;
+                        break;
+                    }
+                }
+            }
+            if (any) lo.cells.emplace_back(col, row);
+        }
+    }
+    g_overrideLayout[key] = std::move(lo);
+    return &g_overrideLayout[key];
+}
+
 // Build the full retail-order sheet for a slot: every frame's fragment j at
 // its manifest `tile` (tiles are disjoint across frames, so no frame can
 // overwrite another).  Pixels come from the frame's override image when it has
@@ -361,25 +424,26 @@ void* BuildSlotSheet(int slot) {
 
         auto ov = atlas->overrides.find(kv.first);
         if (ov != atlas->overrides.end()) {
-            // Override frame: formdata now lists a full 3x3 cell grid; place
-            // each cell's art at source tile (newStart + j), j row-major.
+            // Override frame: formdata now lists exactly the occupied cells;
+            // place each cell's art at source tile (newStart + j), j in the
+            // layout's row-major order.
             auto st = g_frameStart.find(std::make_pair(slot, kv.first));
+            const OverrideLayout* lo = GetOverrideLayout(slot, kv.first, atlas);
             OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
-            int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
-            if (st == g_frameStart.end() || img.rgba.empty()
-                || !OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
+            if (st == g_frameStart.end() || !lo || img.rgba.empty()) {
                 ++framesDrawn;
                 continue;
             }
-            const int ovX = (cox + f.atlas[2] / 2) - (bx0 + bx1) / 2;
-            const int ovY = (coy + f.atlas[3]) - by1;
+            const int ovX = lo->ovX, ovY = lo->ovY;
             const int newStart = st->second;
             const int cols2 = img.w / img.cellW;
             const int ox = (ov->second.cell % (cols2 > 0 ? cols2 : 1)) * img.cellW;
             const int oy = (ov->second.cell / (cols2 > 0 ? cols2 : 1)) * img.cellH;
-            for (int row = 0; row < 3; ++row) {
-                for (int col = 0; col < 3; ++col) {
-                    const int tile = newStart + row * 3 + col;
+            for (size_t j = 0; j < lo->cells.size(); ++j) {
+                const int col = lo->cells[j].first;
+                const int row = lo->cells[j].second;
+                {
+                    const int tile = newStart + static_cast<int>(j);
                     const int tx = (tile % cols) * 32;
                     const int ty = (tile / cols) * 32;
                     for (int yy = 0; yy < 32; ++yy) {
