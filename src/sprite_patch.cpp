@@ -37,6 +37,13 @@ namespace rec2 {
 namespace sprite {
 
 // ---------------------------------------------------------------------------
+// Retail anchors (retail 1.108, image base 0x400000, no ASLR).
+// ---------------------------------------------------------------------------
+
+constexpr uintptr_t kImageBase = 0x400000;
+uintptr_t Va(uintptr_t va) { return patch::Base() + (va - kImageBase); }
+
+// ---------------------------------------------------------------------------
 // State.
 // ---------------------------------------------------------------------------
 
@@ -51,7 +58,165 @@ bool g_pixelsLoaded[68] = {};
 void* g_slotSheet[68] = {};
 bool g_sheetTried[68] = {};
 
+// Source-tile start the patched formdata gives each frame.  Set by
+// EnsureFormdataPatched, read by BuildSlotSheet.  Recorded for EVERY frame of
+// a patched slot, because inserting fragments for override frames shifts every
+// later frame's start.
+std::map<std::pair<int, int>, int> g_frameStart;
+
 namespace {
+
+// ---------------------------------------------------------------------------
+// In-memory formdata extension.
+//
+// The emitter reads the decoded formdata through the global pointer at
+// 0x438ABE0 on every fragment (0x45A5BD), and the slot's table entry likewise
+// (0x45A5CA-0x45A5DD).  For an override slot we relocate that slot's block to
+// the end of a patched copy and repoint the table, giving each override frame
+// a full 3x3 cell list - no code hook, no file regeneration.
+//
+// The slot's arrays are copied verbatim first (other slots' blocks interleave
+// into the counts/starts regions), then only the valid frames are rewritten.
+// ---------------------------------------------------------------------------
+
+constexpr uintptr_t kFormdataPtrVa = 0x438ABE0;
+constexpr uintptr_t kGameMallocVa  = 0x50381C;  // the game's own allocator
+constexpr int kFormdataSlots = 68;
+
+uint16_t Be16(const uint8_t* p) {
+    return static_cast<uint16_t>((p[0] << 8) | p[1]);
+}
+void PutBe16(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v >> 8);
+    p[1] = static_cast<uint8_t>(v);
+}
+uint32_t Be32(const uint8_t* p) {
+    return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16)
+         | (static_cast<uint32_t>(p[2]) << 8) | p[3];
+}
+void PutBe32(uint8_t* p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v >> 24); p[1] = static_cast<uint8_t>(v >> 16);
+    p[2] = static_cast<uint8_t>(v >> 8);  p[3] = static_cast<uint8_t>(v);
+}
+
+uint8_t* Formdata() {
+    return *reinterpret_cast<uint8_t**>(Va(kFormdataPtrVa));
+}
+
+// Highest byte a slot's arrays reach, using the prefix-sum model.
+int SlotExtent(const uint8_t* fd, uint32_t V) {
+    int prefix = 0;
+    for (int F = 0; F < 0x100; ++F) {
+        const int cnt = Be16(fd + V + 0x400 + 2 * F);
+        const int start = Be16(fd + V + 0x600 + 2 * F);
+        if (start != prefix || cnt > 0x1000) break;
+        prefix += cnt;
+    }
+    return static_cast<int>(V) + 0x800 + 2 * prefix;
+}
+
+uint8_t* g_patchedFormdata = nullptr;
+bool g_formdataTried = false;
+
+// The full 3x3 cell list for a 96x96 override art in a cellW cell grid:
+// part = row * (cellW/32) + col, row-major over the 3x3 tiles.
+std::vector<uint16_t> FullCellList(int cellW) {
+    const int c32 = (cellW > 0 ? cellW : 128) / 32;
+    std::vector<uint16_t> parts;
+    for (int row = 0; row < 3; ++row) {
+        for (int col = 0; col < 3; ++col) {
+            parts.push_back(static_cast<uint16_t>(row * c32 + col));
+        }
+    }
+    return parts;
+}
+
+using MallocFn = void* (__cdecl*)(size_t);
+
+bool EnsureFormdataPatched() {
+    if (g_formdataTried) return g_patchedFormdata != nullptr;
+    g_formdataTried = true;
+
+    uint8_t* fd = Formdata();
+    if (!fd) return false;
+
+    // Buffer extent over all slots' used regions.
+    int extent = 0;
+    for (int slot = 0; slot < kFormdataSlots; ++slot) {
+        const uint32_t V = Be32(fd + slot * 4);
+        if (V == 0xCDCDCDCDu) break;
+        const int end = SlotExtent(fd, V);
+        if (end > extent) extent = end;
+    }
+    if (extent <= 0) return false;
+
+    auto gameMalloc = reinterpret_cast<MallocFn>(Va(kGameMallocVa));
+    if (!gameMalloc) return false;
+
+    const int slack = 0x10000;
+    auto* buf = static_cast<uint8_t*>(gameMalloc(static_cast<size_t>(extent) + slack));
+    if (!buf) return false;
+    std::memcpy(buf, fd, static_cast<size_t>(extent));
+
+    int write = extent;
+    bool any = false;
+    for (int slot = 0; slot < kFormdataSlots; ++slot) {
+        const uint32_t V = Be32(fd + slot * 4);
+        if (V == 0xCDCDCDCDu) break;
+        const Atlas* atlas = AtlasForSlot(slot);
+        if (!atlas || atlas->overrides.empty()) continue;
+
+        const int newV = write;
+        // Copy counts + starts verbatim (shared byte ranges with other slots).
+        std::memcpy(buf + newV + 0x400, fd + V + 0x400, 0x200);
+        std::memcpy(buf + newV + 0x600, fd + V + 0x600, 0x200);
+
+        // Walk the slot's valid frames; copy non-override parts, replace
+        // override frames with the full cell list.  Rewrite starts as we go.
+        int oldPrefix = 0;
+        int newPrefix = 0;
+        for (int F = 0; F < 0x100; ++F) {
+            const int cnt = Be16(fd + V + 0x400 + 2 * F);
+            const int start = Be16(fd + V + 0x600 + 2 * F);
+            if (start != oldPrefix || cnt > 0x1000) break;
+
+            std::vector<uint16_t> parts;
+            auto ov = atlas->overrides.find(F);
+            if (ov != atlas->overrides.end()) {
+                parts = FullCellList(atlas->cellW);
+                PutBe16(buf + newV + 0x400 + 2 * F,
+                        static_cast<uint16_t>(parts.size()));
+            } else {
+                for (int i = start; i < start + cnt; ++i) {
+                    parts.push_back(Be16(fd + V + 0x800 + 2 * i));
+                }
+            }
+            g_frameStart[std::make_pair(slot, F)] = newPrefix;
+            PutBe16(buf + newV + 0x600 + 2 * F,
+                    static_cast<uint16_t>(newPrefix));
+            for (size_t k = 0; k < parts.size(); ++k) {
+                PutBe16(buf + newV + 0x800 + 2 * (newPrefix + static_cast<int>(k)),
+                        parts[k]);
+            }
+            newPrefix += static_cast<int>(parts.size());
+            oldPrefix += cnt;
+        }
+        write = newV + 0x800 + 2 * newPrefix;
+        if (write & 1) ++write;
+        PutBe32(buf + slot * 4, static_cast<uint32_t>(newV));
+        any = true;
+    }
+
+    if (!any) return false;
+
+    // Swap the global.  The original buffer is left as the game owns it; our
+    // copy is allocated with the game's allocator so a later free stays valid.
+    *reinterpret_cast<uint8_t**>(Va(kFormdataPtrVa)) = buf;
+    g_patchedFormdata = buf;
+    LogAt(1, "sprites: formdata patched in memory (%d bytes used of %d)",
+          write, extent + slack);
+    return true;
+}
 
 bool LoadAtlasPixels(int slot) {
     if (slot < 0 || slot >= 68) return false;
@@ -184,71 +349,95 @@ void* BuildSlotSheet(int slot) {
     const int cellW = atlas->cellW > 0 ? atlas->cellW : 128;
     const int cellH = atlas->cellH > 0 ? atlas->cellH : 128;
 
+    // Patch formdata first: override frames get a full cell list, and their
+    // source-tile start is recorded in g_overrideStart for placement below.
+    if (!atlas->overrides.empty()) EnsureFormdataPatched();
+
     size_t framesDrawn = 0;
     for (const auto& kv : atlas->frames) {
         const Frame& f = kv.second;
         const int ax0 = f.atlas[0], ay0 = f.atlas[1];
         const int cox = f.cellOffset[0], coy = f.cellOffset[1];
 
-        // Override art: align the cell's bbox bottom-centre on the composed
-        // rect's bottom-centre, then source pixels from the override.
-        const OverrideImage* oi = nullptr;
-        int ovX = 0, ovY = 0;
         auto ov = atlas->overrides.find(kv.first);
         if (ov != atlas->overrides.end()) {
+            // Override frame: formdata now lists a full 3x3 cell grid; place
+            // each cell's art at source tile (newStart + j), j row-major.
+            auto st = g_frameStart.find(std::make_pair(slot, kv.first));
             OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
             int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
-            if (!img.rgba.empty()
-                && OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
-                const int oldCx = cox + f.atlas[2] / 2;
-                const int oldBottom = coy + f.atlas[3];
-                const int newCx = (bx0 + bx1) / 2;
-                const int newBottom = by1;
-                ovX = oldCx - newCx;
-                ovY = oldBottom - newBottom;
-                oi = &img;
+            if (st == g_frameStart.end() || img.rgba.empty()
+                || !OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
+                ++framesDrawn;
+                continue;
             }
+            const int ovX = (cox + f.atlas[2] / 2) - (bx0 + bx1) / 2;
+            const int ovY = (coy + f.atlas[3]) - by1;
+            const int newStart = st->second;
+            const int cols2 = img.w / img.cellW;
+            const int ox = (ov->second.cell % (cols2 > 0 ? cols2 : 1)) * img.cellW;
+            const int oy = (ov->second.cell / (cols2 > 0 ? cols2 : 1)) * img.cellH;
+            for (int row = 0; row < 3; ++row) {
+                for (int col = 0; col < 3; ++col) {
+                    const int tile = newStart + row * 3 + col;
+                    const int tx = (tile % cols) * 32;
+                    const int ty = (tile / cols) * 32;
+                    for (int yy = 0; yy < 32; ++yy) {
+                        const int dy = ty + yy;
+                        if (dy < 0 || dy >= sheetH) continue;
+                        const int sy = (row * 32 + yy) - ovY;
+                        if (sy < 0 || sy >= img.cellH) continue;
+                        for (int xx = 0; xx < 32; ++xx) {
+                            const int dx = tx + xx;
+                            if (dx < 0 || dx >= sheetW) continue;
+                            const int sx = (col * 32 + xx) - ovX;
+                            if (sx < 0 || sx >= img.cellW) continue;
+                            const size_t si =
+                                (static_cast<size_t>(oy + sy) * img.w + ox + sx) * 4;
+                            if (si + 3 >= img.rgba.size()) continue;
+                            if (img.rgba[si + 3] == 0) continue;
+                            const size_t di = (static_cast<size_t>(dy) * sheetW + dx) * 4;
+                            sheet[di + 0] = img.rgba[si + 0];
+                            sheet[di + 1] = img.rgba[si + 1];
+                            sheet[di + 2] = img.rgba[si + 2];
+                            sheet[di + 3] = img.rgba[si + 3];
+                        }
+                    }
+                }
+            }
+            ++framesDrawn;
+            continue;
         }
 
-        for (const Fragment& frag : f.fragments) {
-            const int tx = (frag.tile % cols) * 32;
-            const int ty = (frag.tile / cols) * 32;
+        // The patched start for this frame (falls back to the manifest tile
+        // when the slot was not patched).  Every later frame shifts when an
+        // earlier override frame grows, so this must be the patched value for
+        // ALL frames, not just override ones.
+        auto st = g_frameStart.find(std::make_pair(slot, kv.first));
+        const int base = (st != g_frameStart.end())
+            ? st->second : (f.fragments.empty() ? 0 : f.fragments[0].tile);
+
+        for (size_t j = 0; j < f.fragments.size(); ++j) {
+            const Fragment& frag = f.fragments[j];
+            const int tile = base + static_cast<int>(j);
+            const int tx = (tile % cols) * 32;
+            const int ty = (tile / cols) * 32;
             for (int yy = 0; yy < 32; ++yy) {
                 const int dy = ty + yy;
                 if (dy < 0 || dy >= sheetH) continue;
                 for (int xx = 0; xx < 32; ++xx) {
                     const int dx = tx + xx;
                     if (dx < 0 || dx >= sheetW) continue;
-                    uint8_t r = 0, g = 0, b = 0, a = 0;
-                    if (oi) {
-                        // Override cell pixel at this cell coordinate.
-                        const int cx = frag.dst[0] + xx;
-                        const int cy = frag.dst[1] + yy;
-                        const int sx = cx - ovX;
-                        const int sy = cy - ovY;
-                        if (sx < 0 || sy < 0 || sx >= oi->cellW || sy >= oi->cellH)
-                            continue;
-                        const int cols2 = oi->w / oi->cellW;
-                        const int ox = (ov->second.cell % (cols2 > 0 ? cols2 : 1)) * oi->cellW;
-                        const int oy = (ov->second.cell / (cols2 > 0 ? cols2 : 1)) * oi->cellH;
-                        const size_t si = (static_cast<size_t>(oy + sy) * oi->w + ox + sx) * 4;
-                        if (si + 3 >= oi->rgba.size()) continue;
-                        r = oi->rgba[si + 0]; g = oi->rgba[si + 1];
-                        b = oi->rgba[si + 2]; a = oi->rgba[si + 3];
-                    } else {
-                        const int ay = ay0 + (frag.dst[1] + yy - coy);
-                        const int ax = ax0 + (frag.dst[0] + xx - cox);
-                        if (ax < 0 || ax >= px.w || ay < 0 || ay >= px.h) continue;
-                        const size_t si = (static_cast<size_t>(ay) * px.w + ax) * 4;
-                        r = px.rgba[si + 0]; g = px.rgba[si + 1];
-                        b = px.rgba[si + 2]; a = px.rgba[si + 3];
-                    }
-                    if (a == 0) continue;
+                    const int ay = ay0 + (frag.dst[1] + yy - coy);
+                    const int ax = ax0 + (frag.dst[0] + xx - cox);
+                    if (ax < 0 || ax >= px.w || ay < 0 || ay >= px.h) continue;
+                    const size_t si = (static_cast<size_t>(ay) * px.w + ax) * 4;
+                    if (px.rgba[si + 3] == 0) continue;
                     const size_t di = (static_cast<size_t>(dy) * sheetW + dx) * 4;
-                    sheet[di + 0] = r;
-                    sheet[di + 1] = g;
-                    sheet[di + 2] = b;
-                    sheet[di + 3] = a;
+                    sheet[di + 0] = px.rgba[si + 0];
+                    sheet[di + 1] = px.rgba[si + 1];
+                    sheet[di + 2] = px.rgba[si + 2];
+                    sheet[di + 3] = px.rgba[si + 3];
                 }
             }
         }
@@ -258,8 +447,13 @@ void* BuildSlotSheet(int slot) {
     void* tex = tex::CreateTextureFromRgba(sheetW, sheetH, sheet.data());
     g_slotSheet[slot] = tex;
     if (tex) {
-        LogAt(1, "sprites: rebuilt retail-order sheet chr%02d (%zu frames, %dx%d)",
-              slot, framesDrawn, sheetW, sheetH);
+        size_t overrideCount = 0;
+        for (const auto& kv : atlas->frames) {
+            if (atlas->overrides.count(kv.first)) ++overrideCount;
+        }
+        LogAt(1, "sprites: rebuilt retail-order sheet chr%02d (%zu frames, "
+              "%zu override(s), %dx%d)", slot, framesDrawn, overrideCount,
+              sheetW, sheetH);
     }
     return tex;
 }
@@ -275,7 +469,14 @@ void* BuildSlotSheet(int slot) {
 void* SheetForChrTexture(int slot) {
     if (slot < 0 || slot >= 68) return nullptr;
     if (!Cfg().sprites.enable) return nullptr;
-    return BuildSlotSheet(slot);
+    void* sheet = BuildSlotSheet(slot);
+    static bool logged[68] = {};
+    if (!logged[slot]) {
+        logged[slot] = true;
+        LogAt(1, "sprites: chr sheet bound for slot %d -> %s", slot,
+              sheet ? "rebuilt sheet" : "no sheet");
+    }
+    return sheet;
 }
 
 // ---------------------------------------------------------------------------
