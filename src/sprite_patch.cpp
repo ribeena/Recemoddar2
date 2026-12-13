@@ -171,14 +171,29 @@ bool EnsureFormdataPatched() {
         std::memcpy(buf + newV + 0x400, fd + V + 0x400, 0x200);
         std::memcpy(buf + newV + 0x600, fd + V + 0x600, 0x200);
 
-        // Walk the slot's valid frames; copy non-override parts, replace
-        // override frames with the full cell list.  Rewrite starts as we go.
-        int oldPrefix = 0;
-        int newPrefix = 0;
+        // The file only defines a prefix-sum chain up to the slot's last used
+        // frame (64 for chr00); beyond that the arrays hold 0xCDCD filler.
+        // Find the end of the valid chain so new frames can be added past it.
+        int validFrames = 0;
+        int chainPrefix = 0;
         for (int F = 0; F < 0x100; ++F) {
             const int cnt = Be16(fd + V + 0x400 + 2 * F);
             const int start = Be16(fd + V + 0x600 + 2 * F);
-            if (start != oldPrefix || cnt > 0x1000) break;
+            if (start != chainPrefix || cnt > 0x1000) break;
+            chainPrefix += cnt;
+            validFrames = F + 1;
+        }
+
+        // Walk all 256 frame slots.  Valid frames keep their fragments; an
+        // override (including a brand-new frame id past the retail chain) gets
+        // a cell list; unused frames become explicit empties.  The relocated
+        // block is a private copy, so filling every entry cannot clobber the
+        // other slots that interleave in the original buffer.
+        int oldPrefix = 0;
+        int newPrefix = 0;
+        for (int F = 0; F < 0x100; ++F) {
+            const int cnt = (F < validFrames)
+                ? Be16(fd + V + 0x400 + 2 * F) : 0;
 
             std::vector<uint16_t> parts;
             auto ov = atlas->overrides.find(F);
@@ -190,14 +205,21 @@ bool EnsureFormdataPatched() {
                         parts.push_back(static_cast<uint16_t>(cell.second * c32 + cell.first));
                     }
                 }
-                PutBe16(buf + newV + 0x400 + 2 * F,
-                        static_cast<uint16_t>(parts.size()));
-            } else {
-                for (int i = start; i < start + cnt; ++i) {
+            } else if (F < validFrames) {
+                for (int i = oldPrefix; i < oldPrefix + cnt; ++i) {
                     parts.push_back(Be16(fd + V + 0x800 + 2 * i));
                 }
             }
+            const size_t cap = static_cast<size_t>(extent) + static_cast<size_t>(slack);
+            if (static_cast<size_t>(newV) + 0x800
+                    + 2 * (static_cast<size_t>(newPrefix) + parts.size()) > cap) {
+                LogAt(0, "sprites: formdata patch overflow at slot %d frame %d; "
+                         "frame left empty", slot, F);
+                parts.clear();
+            }
             g_frameStart[std::make_pair(slot, F)] = newPrefix;
+            PutBe16(buf + newV + 0x400 + 2 * F,
+                    static_cast<uint16_t>(parts.size()));
             PutBe16(buf + newV + 0x600 + 2 * F,
                     static_cast<uint16_t>(newPrefix));
             for (size_t k = 0; k < parts.size(); ++k) {
