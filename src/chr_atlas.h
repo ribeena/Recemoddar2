@@ -64,8 +64,13 @@ struct Atlas {
     int sheetH = 0;    // atlas PNG height
     int retailW = 0;   // retail sheet width  (512 for chr00)
     int retailH = 0;   // retail sheet height (1024 for chr00)
-    int cellW = 0;    // cell width  (128 for recette.idx)
+    int cellW = 0;    // retail cell width  (128 for recette.idx)
     int cellH = 0;
+    // The authoring cell size (`atlas_grid.cell`, 96 for chr00).  A modder's
+    // override strip is a row of cells this size, NOT the retail 128 cell, so
+    // bbox/alignment must use it while destination cells use the retail grid.
+    int gridCellW = 0;
+    int gridCellH = 0;
     int frontColumn = 0;
     std::map<int, Frame> frames;   // frame id -> composed frame
     std::map<int, FrameOverride> overrides;  // frame id -> replacement art

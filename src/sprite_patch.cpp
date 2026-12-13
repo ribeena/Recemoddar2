@@ -279,8 +279,6 @@ OverrideImage& LoadOverrideImage(const FrameOverride& ov, int cellW, int cellH) 
     if (it != g_overrideImages.end()) return it->second;
     OverrideImage& oi = g_overrideImages[cacheKey];
     oi.tried = true;
-    oi.cellW = cellW;
-    oi.cellH = cellH;
 
     std::wstring name(ov.image.begin(), ov.image.end());
     std::wstring path = ExeDir() + L"\\overrides\\chr\\" + name;
@@ -290,6 +288,23 @@ OverrideImage& LoadOverrideImage(const FrameOverride& ov, int cellW, int cellH) 
             oi.rgba.clear();
         }
     }
+    // The strip's cell size comes from the manifest's authoring grid.  When a
+    // manifest has no `atlas_grid.cell`, assume a single row of square cells
+    // (the documented authoring shape: e.g. 384x96 = four 96x96 cells).
+    if (cellW <= 0 || cellH <= 0) {
+        if (oi.h > 0 && oi.w > 0 && oi.w % oi.h == 0) {
+            cellW = oi.h;
+            cellH = oi.h;
+        } else {
+            cellW = oi.w > 0 ? oi.w : cellW;
+            cellH = oi.h > 0 ? oi.h : cellH;
+        }
+    }
+    oi.cellW = cellW > 0 ? cellW : 96;
+    oi.cellH = cellH > 0 ? cellH : 96;
+    LogAt(2, "sprites: override image %s %dx%d, cell %dx%d (%d cols)",
+          ov.image.c_str(), oi.w, oi.h, oi.cellW, oi.cellH,
+          oi.cellW > 0 ? oi.w / oi.cellW : 0);
     // Key the requested background colour to transparent (a lossy re-save may
     // have flattened alpha onto a solid colour).
     if (ov.hasKey && !oi.rgba.empty()) {
@@ -342,9 +357,16 @@ const OverrideLayout* GetOverrideLayout(int slot, int frame, const Atlas* atlas)
     if (fit == atlas->frames.end() || ov == atlas->overrides.end()) return nullptr;
     const Frame& f = fit->second;
 
+    // Destination cells are on the RETAIL cell grid (128 for chr00), but the
+    // override strip's cells are the authoring grid (96).  Mixing these up
+    // slices a 384x96 strip as three 128-wide cells and bleeds frame N+1 into
+    // frame N (and leaves the last cell empty) - exactly the "missing panels,
+    // cycling" symptom.
     const int cellW = atlas->cellW > 0 ? atlas->cellW : 128;
     const int cellH = atlas->cellH > 0 ? atlas->cellH : 128;
-    OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
+    const int ovCellW = atlas->gridCellW > 0 ? atlas->gridCellW : 0;
+    const int ovCellH = atlas->gridCellH > 0 ? atlas->gridCellH : 0;
+    OverrideImage& img = LoadOverrideImage(ov->second, ovCellW, ovCellH);
     int bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
     if (img.rgba.empty()
         || !OverrideCellBbox(img, ov->second.cell, bx0, by0, bx1, by1)) {
@@ -352,10 +374,13 @@ const OverrideLayout* GetOverrideLayout(int slot, int frame, const Atlas* atlas)
     }
 
     OverrideLayout lo;
-    lo.cellW = cellW;
-    lo.cellH = cellH;
-    lo.ovX = (f.cellOffset[0] + f.atlas[2] / 2) - (bx0 + bx1) / 2;
-    lo.ovY = (f.cellOffset[1] + f.atlas[3]) - by1;
+    lo.cellW = img.cellW;
+    lo.cellH = img.cellH;
+    // Align the art's bbox bottom-centre on the frame's composed rect.  The
+    // rect's last pixel is cellOffset + size - 1; using `size` put the sprite
+    // one pixel down/right.
+    lo.ovX = (f.cellOffset[0] + (f.atlas[2] - 1) / 2) - (bx0 + bx1) / 2;
+    lo.ovY = (f.cellOffset[1] + f.atlas[3] - 1) - by1;
 
     const int c32 = cellW / 32;
     const int r32 = cellH / 32;
@@ -382,6 +407,10 @@ const OverrideLayout* GetOverrideLayout(int slot, int frame, const Atlas* atlas)
             if (any) lo.cells.emplace_back(col, row);
         }
     }
+    LogAt(2, "sprites: frame %d cell %d bbox %d,%d..%d,%d -> ov %d,%d, "
+             "%zu cell(s) in %dx%d retail grid",
+          frame, ov->second.cell, bx0, by0, bx1, by1, lo.ovX, lo.ovY,
+          lo.cells.size(), cellW, cellH);
     g_overrideLayout[key] = std::move(lo);
     return &g_overrideLayout[key];
 }
@@ -409,11 +438,10 @@ void* BuildSlotSheet(int slot) {
 
     std::vector<uint8_t> sheet(static_cast<size_t>(sheetW) * sheetH * 4, 0);
     const AtlasPixels& px = g_atlasPixels[slot];
-    const int cellW = atlas->cellW > 0 ? atlas->cellW : 128;
-    const int cellH = atlas->cellH > 0 ? atlas->cellH : 128;
 
-    // Patch formdata first: override frames get a full cell list, and their
-    // source-tile start is recorded in g_overrideStart for placement below.
+    // Patch formdata first: override frames get exactly the occupied cell
+    // list, and their source-tile start is recorded in g_frameStart for
+    // placement below.
     if (!atlas->overrides.empty()) EnsureFormdataPatched();
 
     size_t framesDrawn = 0;
@@ -429,7 +457,9 @@ void* BuildSlotSheet(int slot) {
             // layout's row-major order.
             auto st = g_frameStart.find(std::make_pair(slot, kv.first));
             const OverrideLayout* lo = GetOverrideLayout(slot, kv.first, atlas);
-            OverrideImage& img = LoadOverrideImage(ov->second, cellW, cellH);
+            OverrideImage& img = lo
+                ? LoadOverrideImage(ov->second, lo->cellW, lo->cellH)
+                : LoadOverrideImage(ov->second, 0, 0);
             if (st == g_frameStart.end() || !lo || img.rgba.empty()) {
                 ++framesDrawn;
                 continue;

@@ -96,6 +96,13 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
         out.sheetW = static_cast<int>(size->arrayValue[0].numberValue);
         out.sheetH = static_cast<int>(size->arrayValue[1].numberValue);
     }
+    const JsonValue* gridCell = (grid && grid->type == JsonValue::Object)
+        ? grid->find("cell") : nullptr;
+    if (gridCell && gridCell->type == JsonValue::Array
+        && gridCell->arrayValue.size() >= 2) {
+        out.gridCellW = static_cast<int>(gridCell->arrayValue[0].numberValue);
+        out.gridCellH = static_cast<int>(gridCell->arrayValue[1].numberValue);
+    }
     const JsonValue* sheet = root.find("sheet_size");
     if (sheet && sheet->type == JsonValue::Array && sheet->arrayValue.size() >= 2) {
         out.retailW = static_cast<int>(sheet->arrayValue[0].numberValue);
