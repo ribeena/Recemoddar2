@@ -122,7 +122,7 @@ the engine's own layout constants:
 ; <asset path substring>   = left | right | centre | fill | bars | expand | <design units>
 ; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand | <design units>
 ; either key may carry a width floor: ... w<design units>
-worldmap_nomal        = bars              ; town-map art, shape of the texture
+worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = bars              ; adventurer guild / selection screens
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
