@@ -155,6 +155,7 @@ constexpr DWORD kPtTriangleStrip      = 5;
 
 constexpr DWORD kFvfXyzRhw            = 0x004;
 constexpr DWORD kFvfDiffuse           = 0x040;
+constexpr DWORD kFvfSpecular          = 0x080;
 constexpr DWORD kFvfTex1              = 0x100;
 constexpr DWORD kFvfXyzRhwDiffuseTex1 = kFvfXyzRhw | kFvfDiffuse | kFvfTex1;
 

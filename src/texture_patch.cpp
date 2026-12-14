@@ -35,6 +35,7 @@
 #include <cwctype>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #pragma comment(lib, "windowscodecs.lib")
@@ -137,6 +138,10 @@ struct GameImage {
 std::unordered_map<void*, Override> g_map;   // original texture -> override
 std::unordered_map<void*, FilterClass> g_class;  // texture pointer -> filter class
 std::unordered_map<void*, std::string> g_paths;  // texture pointer -> LoadImage path
+// Live replacement textures. Kept separately from g_map because callers ask
+// "is this object ours?" for a pointer that may have been freed and reissued
+// to a retail texture: g_map values alone would then misreport the newcomer.
+std::unordered_set<void*> g_ours;
 std::unordered_map<std::string, std::wstring> g_lookup;  // game path -> file ("" none)
 FilterClass g_boundClass = FilterClass::Other;  // class of stage-0 bound texture
 void* g_boundTexture = nullptr;  // final stage-0 texture (after shims/overrides)
@@ -766,6 +771,7 @@ void DropOverride(void* originalTexture) {
         g_class.erase(it->second.texture);
         g_class.erase(originalTexture);
         g_paths.erase(it->second.texture);
+        g_ours.erase(it->second.texture);
         ReleaseTexture(it->second.texture);
         g_map.erase(it);
         ++g_stats.released;
@@ -788,6 +794,10 @@ void ApplyOverride(const char* path, void* previous, void* original,
     DropOverride(original);
 
     EnterCriticalSection(&g_cs);
+    // `original` is a retail texture slot. If its address was previously used
+    // by one of our replacements, that object has been freed and this load
+    // owns the address now, so the replacement can no longer be live.
+    g_ours.erase(original);
     g_class[original] = cls;
     if (path && *path) g_paths[original] = path;
     LeaveCriticalSection(&g_cs);
@@ -862,6 +872,7 @@ void ApplyOverride(const char* path, void* previous, void* original,
 
     EnterCriticalSection(&g_cs);
     g_map[original] = Override{ours, decoded.width, decoded.height, g_present, file};
+    g_ours.insert(ours);
     g_class[ours] = cls;
     g_paths[ours] = path;
     LeaveCriticalSection(&g_cs);
@@ -929,6 +940,7 @@ void __cdecl Hook_ReleaseGroup(int group) {
             if (it != g_map.end()) {
                 g_class.erase(it->second.texture);
                 g_paths.erase(it->second.texture);
+                g_ours.erase(it->second.texture);
                 ReleaseTexture(it->second.texture);
                 g_map.erase(it);
                 ++g_stats.released;
@@ -1210,6 +1222,34 @@ bool IsLiveTexture(void* texture) {
                        || LiveOverrideTexture(texture));
 }
 
+bool IsReplacementTexture(void* texture) {
+    if (!texture || !g_csInit) return false;
+    EnterCriticalSection(&g_cs);
+    const bool ours = g_ours.find(texture) != g_ours.end();
+    LeaveCriticalSection(&g_cs);
+    return ours;
+}
+
+bool TextureSize(void* texture, int& width, int& height) {
+    width = 0;
+    height = 0;
+    if (!texture) return false;
+
+    // IDirect3DTexture8: GetLevelDesc is the 15th method (vtable index 14,
+    // after the 11 IUnknown/Resource/BaseTexture entries).
+    using GetLevelDescFn = HRESULT (STDMETHODCALLTYPE*)(void*, UINT,
+                                                       SurfaceDesc8*);
+    void** vt = *reinterpret_cast<void***>(texture);
+    if (!vt || !vt[14]) return false;
+
+    SurfaceDesc8 desc = {};
+    const HRESULT hr = reinterpret_cast<GetLevelDescFn>(vt[14])(texture, 0, &desc);
+    if (FAILED(hr) || !desc.Width || !desc.Height) return false;
+    width = static_cast<int>(desc.Width);
+    height = static_cast<int>(desc.Height);
+    return true;
+}
+
 void OnPresent() {
     if (!g_installed || !g_csInit) return;
     ++g_present;
@@ -1230,6 +1270,7 @@ void OnPresent() {
             g_class.erase(it->first);
             g_paths.erase(it->second.texture);
             g_paths.erase(it->first);
+            g_ours.erase(it->second.texture);
             ReleaseTexture(it->second.texture);
             it = g_map.erase(it);
             ++g_stats.swept;

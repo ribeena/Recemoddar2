@@ -37,6 +37,14 @@ void* BoundTexture();
 // model debug log show which retail image a DrawSubset is drawing with.
 std::string TexturePath(void* texture);
 
+// True when the object is one of our replacement textures (an override file was
+// loaded), not a retail texture the game created. Full-screen UI backdrops use
+// this to decide whether to show the whole texture or retail's sub-rectangle.
+bool IsReplacementTexture(void* texture);
+
+// Pixel size of a bound D3D8 texture's level 0; false when unavailable.
+bool TextureSize(void* texture, int& width, int& height);
+
 // Phase 4 material textures: create a texture from image bytes packed in a
 // .glb (or read from a mod file). `extension` is the lower-case extension
 // including the dot (".png", ".tga", ...); content sniffing covers the common

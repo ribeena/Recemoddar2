@@ -178,19 +178,31 @@ void WriteGameSize(int w, int h) {
 
 bool  g_wide = false;
 float g_uiWidth = 1.0f;    // renderW / 640: the scale the engine already applied
-float g_uiHeight = 1.0f;   // renderH / 480: the scale wide mode wants instead
-float g_uiBar = 0.0f;      // pillarbox width in screen pixels
 int   g_renderW = 0;
 
-// Set by a `bars` [HUD] rule: the screen is 4:3 art over the game's clear
-// colour, so the blit keeps only the centre 4:3 slice and leaves BarsColor at
-// the sides instead of the game's per-screen clear colour. Two flags because a
-// batch's rule is only known when that batch is drawn, and HUD batches can be
-// submitted before the background one: `g_pillarboxNext` is this frame's
-// finding, `g_pillarbox` carries it to the next frame so that frame's HUD
-// batches already stay on the art instead of being pulled into the crop.
-bool g_pillarbox = false;
-bool g_pillarboxNext = false;
+// Where the 640x480 design canvas lands on screen. The default is the retail
+// 4:3 canvas at full screen height, centred. A `bars` UI backdrop replaces it
+// with a layer whose height is still the screen height but whose width follows
+// the texture's own shape: 4:3 art keeps the black pillarbox, a 16:9
+// replacement fills the frame, wider art loses a sliver at the sides. Whatever
+// the art does not cover is BarsColor.
+struct LayerMap {
+    float sx = 1.0f;
+    float sy = 1.0f;
+    float offX = 0.0f;
+    float offY = 0.0f;
+    float width = 0.0f;   // screen pixels covered by the 640-unit canvas
+};
+LayerMap g_layerRetail;   // 4:3 canvas, height = renderH, centred
+LayerMap g_layer;         // mapping used for the frame currently drawn
+LayerMap g_layerNext;     // mapping a `bars` backdrop asked for; next frame
+
+// Two flags because a batch's rule is only known when that batch is drawn and
+// HUD batches can come before the backdrop one: `g_layerFrameNext` is this
+// frame's finding, `g_layerFrame` carries it to the next frame (blit crop and
+// layer map). A steady screen settles after one frame.
+bool g_layerFrame = false;
+bool g_layerFrameNext = false;
 
 // 2D vertices reach the driver through DrawPrimitiveUP (slot 72), either from
 // the engine's Flush2D (0x405354) or from direct submissions such as the
@@ -222,6 +234,9 @@ struct BatchRule {
     float offset = 0.0f;
     float x0 = 0.0f;    // fill: batch bounds in design units
     float x1 = 0.0f;
+    bool byRect = false;  // left/right: align the rule rect, not the batch
+    float rx0 = 0.0f;     // the rule's design rect (byRect rules)
+    float rx1 = 0.0f;
     const char* name = "centre";
 };
 
@@ -242,16 +257,21 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         if (rule.minW > 0.0f && (bx1 - bx0) < rule.minW) continue;
         out.anchor = rule.anchor;
         out.offset = rule.offset;
+        out.byRect = rule.byRect;
+        out.rx0 = rule.x0;
+        out.rx1 = rule.x1;
+        out.x0 = bx0;
+        out.x1 = bx1;
         if (rule.anchor == L"left") {
             out.name = "left";
         } else if (rule.anchor == L"right") {
             out.name = "right";
         } else if (rule.anchor == L"fill") {
             out.name = "fill";
-            out.x0 = bx0;
-            out.x1 = bx1;
         } else if (rule.anchor == L"bars") {
             out.name = "bars";
+        } else if (rule.anchor == L"expand") {
+            out.name = "expand";
         } else if (rule.anchor == L"offset") {
             out.name = "offset";
         } else {
@@ -271,7 +291,7 @@ void BeginLayoutDump(const char* reason) {
 
 void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
               int count, const float* raw, float bx0, float by0, float bx1,
-              float by1, float shift) {
+              float by1, float shift, float u0, float v0, float u1, float v1) {
     const bool dumping = g_dumpFrames > 0;
     if (!dumping &&
         (g_logLayoutLeft <= 0 || g_presents < static_cast<uint64_t>(g_logFrom))) {
@@ -287,15 +307,23 @@ void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
     g_logSeen.emplace_back(key);
     if (!dumping) --g_logLayoutLeft;
 
-    LogAt(1, "batch: %-6s %-30s tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f design=%.1f,%.1f..%.1f,%.1f (%+.0f px)",
+    LogAt(1, "batch: %-6s %-30s tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f "
+             "design=%.1f,%.1f..%.1f,%.1f uv=%.3f,%.3f..%.3f,%.3f (%+.0f px)",
           rule.name, path.empty() ? "(no path)" : path.c_str(), texture, count,
-          raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1, shift);
+          raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1,
+          u0, v0, u1, v1, shift);
 }
 
 void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     const size_t stride = strideBytes / sizeof(float);
+    // The 2D batches carry D3DFVF_XYZRHW | DIFFUSE | SPECULAR | TEX1 (0x1C4):
+    // position 0..3, diffuse 4, specular 5, u 6, v 7. Read the offsets from the
+    // FVF so a batch without the specular slot still works.
+    const size_t uIdx = (g_currentFvf & d3d8::kFvfSpecular) ? 6 : 5;
+    const size_t vIdx = uIdx + 1;
     const float invW = 1.0f / g_uiWidth;
     float bx0 = FLT_MAX, by0 = FLT_MAX, bx1 = -FLT_MAX, by1 = -FLT_MAX;
+    float u0 = FLT_MAX, v0 = FLT_MAX, u1 = -FLT_MAX, v1 = -FLT_MAX;
     float raw[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
     for (size_t i = 0; i < count; ++i) {
         const float* v = verts + i * stride;
@@ -309,32 +337,113 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         if (dx > bx1) bx1 = dx;
         if (dy < by0) by0 = dy;
         if (dy > by1) by1 = dy;
+        if (v[uIdx] < u0) u0 = v[uIdx];
+        if (v[uIdx] > u1) u1 = v[uIdx];
+        if (v[vIdx] < v0) v0 = v[vIdx];
+        if (v[vIdx] > v1) v1 = v[vIdx];
     }
 
     void* texture = tex::BoundTexture();
     const std::string path = NormalisePath(tex::TexturePath(texture));
     BatchRule rule = MatchBatch(path, bx0, by0, bx1, by1);
-    // On a `bars` frame the whole 2D layer is 4:3 art with black sides, so
-    // pulling a HUD piece to the physical screen edge would push it into the
-    // crop. Keep placement rules off the art (but let the `bars` rule itself
-    // keep matching, or the frame would toggle between cropped and not).
-    if ((g_pillarbox || g_pillarboxNext) && rule.name[0] != 'b') {
+    // On a `bars` frame the layer map places the whole 2D canvas by the
+    // backdrop's shape. Anchor rules are expressed in screen space, so keep
+    // them off such frames or markers and HUD pieces would drift out of the
+    // art. The `bars` rule itself must still match, or the frame would toggle
+    // between native-shape and 4:3 layout every other frame. (`expand` only
+    // moves its own batch, so ordinary rules still apply on those frames.)
+    if ((g_layerFrame || g_layerFrameNext) && rule.name[0] != 'b') {
         rule = BatchRule{};
     }
 
-    float shift = g_uiBar;
+    float shift = g_layer.offX;
+    float scaleX = g_layer.sx;
+    float scaleY = g_layer.sy;
+    float offsetY = g_layer.offY;
     float fillScale = 0.0f;
     if (rule.name[0] == 'l') {          // left
-        shift = 0.0f;
+        // A rect rule marks a HUD cluster: shift the whole rect's left edge to
+        // the screen edge so the pieces keep their relative layout. A path rule
+        // moves the design origin (full-width art starts at x=0 anyway).
+        shift = rule.byRect ? -rule.rx0 * g_layer.sx : 0.0f;
     } else if (rule.name[0] == 'r') {   // right
-        shift = 2.0f * g_uiBar;
+        shift = rule.byRect
+                    ? static_cast<float>(g_renderW) - rule.rx1 * g_layer.sx
+                    : static_cast<float>(g_renderW) - rule.x1 * g_layer.sx;
     } else if (rule.name[0] == 'o') {   // offset
-        shift = g_uiBar + rule.offset * g_uiHeight;
+        shift = g_layer.offX + rule.offset * g_layer.sy;
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
         fillScale = static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
         shift = -rule.x0 * fillScale;
-    } else if (rule.name[0] == 'b') {   // bars
-        g_pillarboxNext = true;
+    } else if (rule.name[0] == 'e') {
+        // expand: this batch alone is a backdrop atlas whose art continues
+        // past the 4:3 window the game samples. Show all of it at the
+        // screen's height; the rest of the 2D layer keeps retail's 4:3
+        // mapping so characters and windows are not stretched with it.
+        int texW = 0, texH = 0;
+        if (tex::TextureSize(texture, texW, texH) && texW > 0 && texH > 0) {
+            const float uSpan = u1 - u0;
+            const float vSpan = v1 - v0;
+            if (uSpan > 0.0f && vSpan > 0.0f) {
+                for (size_t i = 0; i < count; ++i) {
+                    float* v = verts + i * stride;
+                    v[uIdx] = (v[uIdx] - u0) / uSpan;
+                    v[vIdx] = (v[vIdx] - v0) / vSpan;
+                }
+                u0 = 0.0f;
+                v0 = 0.0f;
+                u1 = 1.0f;
+                v1 = 1.0f;
+            }
+            const float width =
+                static_cast<float>(g_plan.renderH) * texW / texH;
+            scaleX = width / 640.0f;
+            scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
+            shift = (static_cast<float>(g_plan.renderW) - width) * 0.5f;
+            offsetY = 0.0f;
+        }
+    } else if (rule.name[0] == 'b') {
+        // bars: native-aspect UI backdrop for screens whose sprites and
+        // markers are laid out in the same design space (town map, guild).
+        // The whole layer follows the backdrop's shape. A replacement covers
+        // it; a retail atlas keeps its sampled sub-rectangle so padding
+        // never appears.
+        g_layerFrameNext = true;
+        // Start from the retail 4:3 mapping so a backdrop we cannot measure
+        // (no level desc) still pillarboxes instead of inheriting whatever the
+        // previous screen's shape was.
+        g_layerNext = g_layerRetail;
+        int texW = 0, texH = 0;
+        const bool replaced = tex::IsReplacementTexture(texture);
+        if (tex::TextureSize(texture, texW, texH)) {
+            const float uSpan = u1 - u0;
+            const float vSpan = v1 - v0;
+            if (replaced && uSpan > 0.0f && vSpan > 0.0f) {
+                for (size_t i = 0; i < count; ++i) {
+                    float* v = verts + i * stride;
+                    v[uIdx] = (v[uIdx] - u0) / uSpan;
+                    v[vIdx] = (v[vIdx] - v0) / vSpan;
+                }
+                u0 = 0.0f;
+                v0 = 0.0f;
+                u1 = 1.0f;
+                v1 = 1.0f;
+            }
+            const float aspect = replaced
+                ? static_cast<float>(texW) / texH
+                : (uSpan * texW) / (vSpan * texH);
+            if (aspect > 0.0f) {
+                // Height is always the screen height; the texture's own shape
+                // decides the width and anything left over stays BarsColor.
+                const float width = static_cast<float>(g_plan.renderH) * aspect;
+                g_layerNext.sy = static_cast<float>(g_plan.renderH) / 480.0f;
+                g_layerNext.sx = width / 640.0f;
+                g_layerNext.width = width;
+                g_layerNext.offX =
+                    (static_cast<float>(g_plan.renderW) - width) * 0.5f;
+                g_layerNext.offY = 0.0f;
+            }
+        }
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -342,12 +451,12 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         const float dx = v[0] * invW;
         const float dy = v[1] * invW;
         v[0] = (fillScale > 0.0f) ? dx * fillScale + shift
-                                  : dx * g_uiHeight + shift;
-        v[1] = dy * g_uiHeight;
+                                  : dx * scaleX + shift;
+        v[1] = dy * scaleY + offsetY;
     }
 
     LogBatch(rule, path, texture, static_cast<int>(count), raw,
-             bx0, by0, bx1, by1, shift);
+             bx0, by0, bx1, by1, shift, u0, v0, u1, v1);
 }
 
 void ApplyWidescreen(const Plan& p) {
@@ -377,10 +486,18 @@ void ApplyWidescreen(const Plan& p) {
                                static_cast<float>(p.renderH) * 4.0f / 3.0f) * 0.5f;
 
     g_uiWidth = widthScale;
-    g_uiHeight = heightScale;
-    g_uiBar = barPixels;
     g_renderW = p.renderW;
     g_wide = true;
+
+    g_layerRetail.sx = heightScale;
+    g_layerRetail.sy = heightScale;
+    g_layerRetail.width = 640.0f * heightScale;
+    g_layerRetail.offX = barPixels;
+    g_layerRetail.offY = 0.0f;
+    g_layer = g_layerRetail;
+    g_layerNext = g_layerRetail;
+    g_layerFrame = false;
+    g_layerFrameNext = false;
 
     g_logLayoutLeft = g_wide ? Cfg().hud.logLayout : 0;
     g_logFrom = Cfg().hud.logFrom;
@@ -888,21 +1005,24 @@ void Blit(void* device, void* back) {
         dh = g_plan.backH;
     }
 
-    // A `bars` rule means the frame is 4:3 art over the game's own clear
-    // colour (town map, event backdrops, guild/selection screens). Keep only
-    // the centre 4:3 slice of the offscreen so BarsColor fills the sides
-    // instead of that clear colour. Everything drawn in 2D design space is
-    // already inside the slice, so nothing is clipped.
+    // A `bars` frame is a UI backdrop laid out for the texture's own shape
+    // rather than for 4:3. The 2D layer occupies [offX, offX + width] of this
+    // render target; blit exactly that span so whatever the art does not cover
+    // is BarsColor. Retail 4:3 atlases keep the pillarbox, a 16:9 replacement
+    // fills the frame, and wider art loses the sides it maps outside.
     float u0 = 0.0f;
     float u1 = 1.0f;
-    if (g_wide && (g_pillarbox || g_pillarboxNext) && g_plan.renderW > 0) {
-        const int slice = g_plan.renderH * 4 / 3;
-        const int left = (g_plan.renderW - slice) / 2;
-        if (left > 0) {
-            dx = (g_plan.backW - g_plan.renderW) / 2 + left;
-            dw = slice;
-            u0 = static_cast<float>(left) / g_plan.renderW;
-            u1 = static_cast<float>(left + slice) / g_plan.renderW;
+    if (g_wide && g_layerFrame && g_plan.renderW > 0) {
+        const float renderW = static_cast<float>(g_plan.renderW);
+        float x0 = g_layer.offX;
+        float x1 = g_layer.offX + g_layer.width;
+        if (x0 < 0.0f) x0 = 0.0f;
+        if (x1 > renderW) x1 = renderW;
+        if (x1 > x0) {
+            dx += static_cast<int>(x0);
+            dw = static_cast<int>(x1 - x0);
+            u0 = x0 / renderW;
+            u1 = x1 / renderW;
         }
     }
     DrawTexQuad(device, dx, dy, dw, dh, g_offTex, u0, u1);
@@ -1306,10 +1426,11 @@ void BeforePresent(void* device) {
     }
 
     Blit(device, back);
-    // Hand this frame's finding to the next frame, which needs it before its
-    // background batch has been drawn.
-    g_pillarbox = g_pillarboxNext;
-    g_pillarboxNext = false;
+    // Hand this frame's finding to the next frame, which needs the layer map
+    // before its background batch is drawn.
+    g_layer = g_layerFrameNext ? g_layerNext : g_layerRetail;
+    g_layerFrame = g_layerFrameNext;
+    g_layerFrameNext = false;
 
     // The backbuffer must be unbound before it can be locked.
     BindOffscreen(device);

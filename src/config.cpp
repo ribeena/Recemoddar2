@@ -238,7 +238,8 @@ void LoadConfig(HMODULE self) {
         }
 
         if (value == L"left" || value == L"right" || value == L"centre" ||
-            value == L"center" || value == L"fill" || value == L"bars") {
+            value == L"center" || value == L"fill" || value == L"bars" ||
+            value == L"expand") {
             rule.anchor = (value == L"center") ? L"centre" : value;
         } else {
             wchar_t* end = nullptr;

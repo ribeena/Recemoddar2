@@ -105,11 +105,10 @@ vertical scale and starts out centred over the scene:
   the direct rotated-sprite drawer (clock wheel/hand) alike. Without this a wide
   frame would show a 1280×960 2D layer.
 
-The mapping is `x' = x / widthScale * heightScale + shift` and
-`y' = y / widthScale * heightScale`, with
-`widthScale = renderW / 640`, `heightScale = renderH / 480` and `shift` chosen
-per `[HUD]` rule (`barPixels` for `centre`, `0` for `left`, `2 * barPixels` for
-`right`).
+The mapping is `x' = x / widthScale * scaleX + shift` and
+`y' = y / widthScale * scaleY + offsetY`, with `widthScale = renderW / 640`.
+Normally `scale`/`offset` are the centred 4:3 canvas (`heightScale = renderH /
+480`, offset `barPixels`); a `[HUD]` rule can replace them for one batch.
 
 ### HUD anchoring (`[HUD]`)
 
@@ -120,19 +119,21 @@ the engine's own layout constants:
 
 ```ini
 [HUD]
-; <asset path substring>   = left | right | centre | fill | bars | <design units>
-; @x0,y0,x1,y1             = left | right | centre | fill | bars | <design units>
+; <asset path substring>   = left | right | centre | fill | bars | expand | <design units>
+; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand | <design units>
 ; either key may carry a width floor: ... w<design units>
-worldmap_nomal        = bars              ; town-map art stays 4:3, sides black
+worldmap_nomal        = bars              ; town-map art, shape of the texture
 boukenguild_bg        = bars              ; adventurer guild / selection screens
-bmp/ivent/bg_         = bars              ; event / cutscene backdrops
+bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
-@0,0,640,40 w400      = fill              ; event letterbox bar (top)
-@0,440,640,480 w400   = fill              ; event letterbox bar (bottom)
 @0,0,260,120          = left              ; day clock + pix counter
-@0,400,240,480        = left              ; merchant level bar
-@420,400,640,480      = right             ; gold / till display
 ```
+
+The shop's bottom-left level bar / bottom-right gold display have no default
+rule: they are individual glyphs, and an open item window draws "Purchase
+Price" / "Number possessed" from the same font in the same 640×480 band, so a
+`@rect` rule would tear those labels apart. Screen-scoped rules would be needed
+to anchor them safely.
 
 - **Path keys** match the asset path `LoadImage` saw (`bmp\item_win.tga`), so
   they are stable across screens that share a sheet.
@@ -143,23 +144,31 @@ bmp/system.bmp        = fill              ; cinematic bars span the full width
   units. It separates a full-width letterbox bar from a small sprite that
   happens to sit in the same strip. (`>=` is not usable: the ini parser splits
   key and value at the first `=`.)
-- `left` drops the centring shift so the batch sits at the real left edge;
-  `right` adds another pillarbox width so it reaches the real right edge;
-  `centre` keeps the centred default (use it to exempt a path from a broader
-  rule); a number is a nudge in design units.
+- `left` / `right` pull a batch to the real screen edge. For a path key that is
+  the batch's own edge; for an `@rect` key the **rect's** edge is aligned, so
+  every piece of a HUD cluster keeps its relative position (put the rect's left
+  edge on the cluster's leftmost art). `centre` keeps the centred default (use
+  it to exempt a path from a broader rule); a number is a nudge in design units.
 - `fill` ignores the centring shift and stretches the batch's design width
   across `renderW`, keeping the vertical scale. Art authored at 16:9 (a mod's
   replacement background, event bars) fills the frame instead of leaving the
   game's clear colour in the side bars.
-- `bars` keeps the batch centred and marks the whole frame as a 4:3 screen: the
-  blit then keeps only the centre 4:3 slice of the rendered frame, so
-  `BarsColor` fills the sides instead of the game's per-screen clear colour.
-  Use it for retail 4:3 art whose other elements (map markers, window frames)
-  are positioned in the same design space and would drift if the art were
-  stretched. On a `bars` frame the placement rules are ignored, so `left` /
-  `right` do not push HUD pieces into the crop. A HUD batch can be submitted
-  before the background one, so the decision is carried into the next frame;
-  a steady screen settles after one frame.
+- `bars` gives the **whole frame** the backdrop's own shape: height stays the
+  screen height, width follows the texture, and `BarsColor` fills whatever is
+  left. A replacement image shows all of itself at its native aspect (a 16:9
+  town-map mod fills the frame); a retail atlas keeps the 4:3 window the game
+  samples, so white padding never appears. Use it for retail 4:3 art whose
+  other elements (map markers, window frames) are positioned in the same design
+  space and would drift if the art alone were stretched. On a `bars` frame the
+  placement rules are ignored, so `left` / `right` do not push HUD pieces out of
+  the art. A HUD batch can be submitted before the background one, so the
+  decision is carried into the next frame; a steady screen settles after one
+  frame.
+- `expand` is like `bars` but applies to **that batch only** and always samples
+  the whole texture. Use it for retail atlases whose art continues past the 4:3
+  window the game samples (event/market backdrops): the backdrop is shown at
+  the screen's height and cropped at the sides, while characters and windows
+  keep retail's 4:3 layout on top.
 - **Rules are evaluated per batch**, not per quad, so text runs and rotated
   sprites are never split. They are first-match-wins in file order.
 

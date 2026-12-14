@@ -140,8 +140,12 @@ struct ModelsConfig {
 //   <number>     = explicit design-unit delta on top of the centred position
 //   fill         = stretch the batch across the full frame width (backgrounds,
 //                  event letterbox bars), keeping its vertical scale
-//   bars         = keep the batch centred and pillarbox the whole frame at
-//                  BarsColor (retail 4:3 screens with in-design markers)
+//   bars         = give the whole frame the backdrop's own shape: height stays
+//                  the screen height, width follows the texture, BarsColor
+//                  beyond it (retail 4:3 screens with in-design markers)
+//   expand       = like bars, but only for this batch and always sampling the
+//                  whole texture (retail atlases whose art continues past the
+//                  4:3 window the game samples)
 struct HudRule {
     // Path form: lower-case asset-path substring (ANSI). Empty for rect rules.
     std::string match;
