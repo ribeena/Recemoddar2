@@ -135,6 +135,11 @@ Price" / "Number possessed" from the same font in the same 640×480 band, so a
 `@rect` rule would tear those labels apart. Screen-scoped rules would be needed
 to anchor them safely.
 
+- The town map is spelled `worldmap_nomal.bmp` (one `a`) in the retail data.
+  Override files have to mirror that stem exactly (`mods/bmp/worldmap_nomal.png`);
+  a file called `worldmap_normal.png` is never requested and is silently ignored.
+  Negative lookups are cached for the process, so add the file before starting
+  the game.
 - **Path keys** match the asset path `LoadImage` saw (`bmp\item_win.tga`), so
   they are stable across screens that share a sheet.
 - **`@rect` keys** match when the batch's *centre* is inside the 640×480 design
