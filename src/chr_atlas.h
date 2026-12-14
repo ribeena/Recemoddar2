@@ -20,6 +20,7 @@
 // The atlas pair is a modder's *authoring surface*, never a rebuild: a PNG +
 // JSON next to the exe overrides the packed retail sheet for that character.
 
+#include <array>
 #include <map>
 #include <string>
 #include <vector>
@@ -50,9 +51,21 @@ struct FrameOverride {
     std::string image;   // file name, resolved next to the atlas
     int cell = 0;        // 0-based cell index in the image strip
     // Optional background colour to key to transparent (e.g. a flatten-to-
-    // white re-save).  hasKey=false leaves the image's own alpha alone.
+    // white re-save).  Only pixels of that colour connected to the image
+    // border are cleared, so enclosed same-colour details (eye whites) stay.
+    // hasKey=false leaves the image's own alpha alone.
     bool hasKey = false;
     int key[3] = {0, 0, 0};
+};
+
+// One `.idx` animation block, copied from the manifest's `animations` array.
+// Each row is the retail data line: five frame ids in the file's own column
+// order (see the .idx header) plus the delay.  The runtime treats this as the
+// authoritative animation table, so a modder edits only the JSON: there is no
+// need to keep a loose idx/recette.idx in sync.
+struct Animation {
+    std::string name;                        // block name from the .idx
+    std::vector<std::array<int, 6>> lines;   // [c0..c4, delay] per row
 };
 
 // One character slot's atlas (chr00..chr67).
@@ -71,9 +84,17 @@ struct Atlas {
     // bbox/alignment must use it while destination cells use the retail grid.
     int gridCellW = 0;
     int gridCellH = 0;
-    int frontColumn = 0;
+    // Opt-in per-facing split (manifest "side_split": true).  Retail maps both
+    // horizontal facings to the same .idx side column and mirrors one; this
+    // makes the unmirrored facing read the diagonal-down column instead, so a
+    // mod can keep retail art on one facing and new frames on the other.
+    bool sideSplit = false;
     std::map<int, Frame> frames;   // frame id -> composed frame
     std::map<int, FrameOverride> overrides;  // frame id -> replacement art
+    // The .idx block table.  Empty in a manifest that only overrides art; when
+    // present it replaces the archive's animation table in memory at first
+    // draw, so the JSON is the single source of truth for which frame ids play.
+    std::vector<Animation> animations;
     bool valid = false;
 };
 

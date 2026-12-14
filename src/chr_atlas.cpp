@@ -3,13 +3,14 @@
 // Parses the manifest that `tools/chr_unpack.py --override/--atlas` writes:
 //   {
 //     "sheet": "recette.bmp", "sheet_size": [512, 1024], "cell": [128, 128],
-//     "front_column": 1,
+//     "atlas_grid": {"cell": [96, 96], "cols": 10, "rows": 5, "size": [960, 480]},
 //     "frames": {
-//       "16": { "frame": 16, "atlas": [x,y,w,h], "cell_offset": [cx,cy],
+//       "16": { "atlas": [x,y,w,h], "cell_offset": [cx,cy],
 //               "size": [w,h], "flip": false,
 //               "fragments": [ {"tile":96,"part":5,"src":[..],"dst":[..]}, ... ] }
 //     },
-//     "animations": [ ... ]   // not needed by the runtime draw path
+//     "frame_overrides": { "56": {"image":"strip.png","cell":0,"like":40} },
+//     "animations": [ ... ]   // the .idx block table (authoritative when present)
 //   }
 //
 // Only the fields the emitter needs are kept.  The atlas PNG itself is loaded
@@ -61,9 +62,8 @@ void ReadInts(const JsonValue* v, int* out, int n) {
 }
 
 // ---------------------------------------------------------------------------
-// Read just the root "front_column" / "cell" hints? No: every field below is
-// per-frame or per-sheet and required to place the quad, so the whole parse
-// must succeed before an atlas counts as usable.
+// Every field below is per-frame or per-sheet and required to place the quad,
+// so the whole parse must succeed before an atlas counts as usable.
 // ---------------------------------------------------------------------------
 
 bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
@@ -112,7 +112,11 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
             out.sheetH = out.retailH;
         }
     }
-    out.frontColumn = static_cast<int>(root.num("front_column", 0));
+    // Optional: split the two horizontal facings across .idx columns 2 and 4
+    // (see the hook in sprite_patch.cpp).  Off unless a manifest asks for it,
+    // because many retail .idx files put a distinct diagonal animation in
+    // column 2.
+    out.sideSplit = root.boolean("side_split", false);
 
     const JsonValue* frames = root.find("frames");
     if (!frames || frames->type != JsonValue::Object) {
@@ -158,7 +162,51 @@ bool ParseManifest(const std::string& text, Atlas& out, std::string& error) {
                     fo.key[i] = static_cast<int>(key->arrayValue[static_cast<size_t>(i)].numberValue);
                 }
             }
+            // Optional: inherit an existing frame's geometry (atlas rect,
+            // cell offset, fragments).  This is how a modder adds a brand-new
+            // frame id (e.g. 56) for the .idx to reference without hand-
+            // writing the packing:  "56": {"image":"strip.png","cell":0,"like":40}
+            const int like = static_cast<int>(kv.second.num("like", -1));
+            if (like >= 0 && out.frames.find(id) == out.frames.end()) {
+                auto src = out.frames.find(like);
+                if (src != out.frames.end()) {
+                    Frame frame = src->second;
+                    frame.frame = id;
+                    out.frames[id] = std::move(frame);
+                }
+            }
             if (!fo.image.empty() && fo.cell >= 0) out.overrides[id] = fo;
+        }
+    }
+
+    // The `.idx` block table, verbatim.  The original converter already wrote
+    // this from the retail idx; the runtime applies it in memory so a modder
+    // never has to edit idx/recette.idx alongside the manifest.  Blocks are
+    // positional: animations[i] is .idx block i, and each row is one data line
+    // ([down, up, diag-down, diag-up, side, delay] in the file's column order).
+    if (const JsonValue* anims = root.find("animations");
+        anims && anims->type == JsonValue::Array) {
+        for (const JsonValue& a : anims->arrayValue) {
+            if (a.type != JsonValue::Object) continue;
+            Animation anim;
+            anim.name = a.string("name", "");
+            const JsonValue* lines = a.find("lines");
+            if (lines && lines->type == JsonValue::Array) {
+                for (const JsonValue& row : lines->arrayValue) {
+                    if (row.type != JsonValue::Array
+                        || row.arrayValue.size() < 6) {
+                        continue;
+                    }
+                    std::array<int, 6> v{};
+                    for (int i = 0; i < 6; ++i) {
+                        v[static_cast<size_t>(i)] =
+                            static_cast<int>(row.arrayValue[static_cast<size_t>(i)]
+                                                 .numberValue);
+                    }
+                    anim.lines.push_back(v);
+                }
+            }
+            out.animations.push_back(std::move(anim));
         }
     }
 

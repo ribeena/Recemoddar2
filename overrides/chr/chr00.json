@@ -1,0 +1,40 @@
+{
+  "sheet": "recette.bmp",
+  "sheet_size": [512, 1024],
+  "cell": [128, 128],
+  "tile": 32,
+  "side_split": true,
+  "atlas_grid": {"cell": [96, 96], "cols": 10, "rows": 5, "size": [960, 480], "align": 16},
+  "frames": {
+    "16": {
+      "atlas": [22, 7, 52, 82],
+      "cell_offset": [41, 42],
+      "size": [52, 82],
+      "flip": false,
+      "fragments": [
+        {"tile": 96, "part": 4, "src": [0, 192, 32, 32], "dst": [0, 32, 32, 32]},
+        {"tile": 97, "part": 5, "src": [32, 192, 32, 32], "dst": [32, 32, 32, 32]},
+        {"tile": 98, "part": 6, "src": [64, 192, 32, 32], "dst": [64, 32, 32, 32]},
+        {"tile": 99, "part": 8, "src": [96, 192, 32, 32], "dst": [0, 64, 32, 32]},
+        {"tile": 100, "part": 9, "src": [128, 192, 32, 32], "dst": [32, 64, 32, 32]},
+        {"tile": 101, "part": 10, "src": [160, 192, 32, 32], "dst": [64, 64, 32, 32]}
+      ]
+    },
+    "17": {
+      "atlas": [84, 7, 51, 83],
+      "cell_offset": [41, 41],
+      "size": [51, 83],
+      "flip": true,
+      "fragments": [
+        {"tile": 96, "part": 4, "src": [0, 192, 32, 32], "dst": [0, 32, 32, 32]}
+      ]
+    }
+  },
+  "animations": [
+    {"name": "\u5f85\u6a5f0\u4e0b", "name_en": "idle 0", "dirs": ["down"],
+     "lines": [[16, 0, 8, 0, 8, 10], [17, 1, 9, 1, 9, 10]]}
+  ],
+  "frame_overrides": {
+    "56": {"image": "strip.png", "cell": 0, "like": 16}
+  }
+}

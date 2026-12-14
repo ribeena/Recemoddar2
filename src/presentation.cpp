@@ -7,6 +7,8 @@
 #include "texture_patch.h"
 
 #include <cstring>
+#include <cstdio>
+#include <cfloat>
 #include <string>
 
 namespace rec2 {
@@ -119,6 +121,8 @@ DWORD g_currentFvf = 0;
 uint64_t g_presents = 0;
 uint64_t g_totalPresents = 0;   // never reset by Reset; drives test/capture triggers
 bool g_captured = false;
+size_t g_captureIndex = 0;    // next entry in display.captureFrames to write
+unsigned g_hotCaptures = 0;   // hot-trigger captures written this run
 bool g_testResetIssued = false;
 bool g_loggedWindow = false;
 bool g_loggedForeignTarget = false;
@@ -148,6 +152,252 @@ void WriteGameSize(int w, int h) {
         return;
     }
     LogAt(2, "presentation: game size globals -> %dx%d", w, h);
+}
+
+// ---------------------------------------------------------------------------
+// Widescreen (Aspect=wide)
+//
+// The retail engine is 4:3 in two independent places:
+//   * the projection builder reads the aspect float at 0x519338 (`1.3333333`);
+//   * 2D is authored in a 640x480 design space, and every 2D path scales the
+//     finished vertices by `current_width / 640`, so a wider window makes the
+//     whole 2D layer bigger instead of revealing more of the scene.
+//
+// Wide mode writes the aspect float so the 3D scene widens, and rewrites the
+// *finished* 2D vertices: x and y are rescaled to the retail vertical scale
+// (height/480) and the 640-wide canvas is centred in the frame. Every 2D path
+// funnels through the engine's sprite batcher, so transforming it there keeps
+// the layer coherent: UI_UV_Layout quads, glyph runs, rotated sprites (the
+// clock wheel and its hand), event bars and backgrounds all get the same
+// mapping and cannot drift apart. The engine's 640-unit design constants are
+// untouched; only the final vertex coordinates change.
+//
+// [HUD] rules then pull selected batches out to the real screen edges, or
+// stretch them across the full frame width (`fill`).
+// ---------------------------------------------------------------------------
+
+bool  g_wide = false;
+float g_uiWidth = 1.0f;    // renderW / 640: the scale the engine already applied
+float g_uiHeight = 1.0f;   // renderH / 480: the scale wide mode wants instead
+float g_uiBar = 0.0f;      // pillarbox width in screen pixels
+int   g_renderW = 0;
+
+// Set by a `bars` [HUD] rule: the screen is 4:3 art over the game's clear
+// colour, so the blit keeps only the centre 4:3 slice and leaves BarsColor at
+// the sides instead of the game's per-screen clear colour. Two flags because a
+// batch's rule is only known when that batch is drawn, and HUD batches can be
+// submitted before the background one: `g_pillarboxNext` is this frame's
+// finding, `g_pillarbox` carries it to the next frame so that frame's HUD
+// batches already stay on the art instead of being pulled into the crop.
+bool g_pillarbox = false;
+bool g_pillarboxNext = false;
+
+// 2D vertices reach the driver through DrawPrimitiveUP (slot 72), either from
+// the engine's Flush2D (0x405354) or from direct submissions such as the
+// rotated-sprite drawer (0x406241, clock wheel/hand). The device hook is the
+// one place all of them meet.
+constexpr size_t kVertexStride = 0x20;
+constexpr DWORD  kFvfPositionMask = 0x00E;
+constexpr DWORD  kFvfXyzRhw = 0x004;
+
+// Discovery log for the [HUD] table: report the first N distinct batches.
+int g_logLayoutLeft = 0;
+int g_logFrom = 0;
+std::vector<std::string> g_logSeen;
+
+// Set by a capture: dump the next frames' batches regardless of the streaming
+// budget, so every capture on disk has a matching layout listing.
+int g_dumpFrames = 0;
+
+std::string NormalisePath(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c == '\\') c = '/';
+    }
+    return s;
+}
+
+struct BatchRule {
+    std::wstring anchor = L"centre";
+    float offset = 0.0f;
+    float x0 = 0.0f;    // fill: batch bounds in design units
+    float x1 = 0.0f;
+    const char* name = "centre";
+};
+
+// First matching [HUD] line for a batch, using its design-space bounds.
+BatchRule MatchBatch(const std::string& path, float bx0, float by0,
+                     float bx1, float by1) {
+    BatchRule out;
+    const float cx = (bx0 + bx1) * 0.5f;
+    const float cy = (by0 + by1) * 0.5f;
+    for (const HudRule& rule : Cfg().hud.rules) {
+        if (rule.byRect) {
+            if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
+                continue;
+            }
+        } else if (path.empty() || path.find(rule.match) == std::string::npos) {
+            continue;
+        }
+        if (rule.minW > 0.0f && (bx1 - bx0) < rule.minW) continue;
+        out.anchor = rule.anchor;
+        out.offset = rule.offset;
+        if (rule.anchor == L"left") {
+            out.name = "left";
+        } else if (rule.anchor == L"right") {
+            out.name = "right";
+        } else if (rule.anchor == L"fill") {
+            out.name = "fill";
+            out.x0 = bx0;
+            out.x1 = bx1;
+        } else if (rule.anchor == L"bars") {
+            out.name = "bars";
+        } else if (rule.anchor == L"offset") {
+            out.name = "offset";
+        } else {
+            out.name = "centre";
+        }
+        return out;
+    }
+    return out;
+}
+
+void BeginLayoutDump(const char* reason) {
+    g_logSeen.clear();
+    g_dumpFrames = 2;
+    LogAt(1, "--- layout dump: %s at present %llu ---", reason,
+          static_cast<unsigned long long>(g_totalPresents));
+}
+
+void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
+              int count, const float* raw, float bx0, float by0, float bx1,
+              float by1, float shift) {
+    const bool dumping = g_dumpFrames > 0;
+    if (!dumping &&
+        (g_logLayoutLeft <= 0 || g_presents < static_cast<uint64_t>(g_logFrom))) {
+        return;
+    }
+
+    char key[512];
+    std::snprintf(key, sizeof(key), "%p|%s|%.1f|%.1f|%.1f|%.1f", texture,
+                  path.c_str(), raw[0], raw[1], raw[2], raw[3]);
+    for (const std::string& seen : g_logSeen) {
+        if (seen == key) return;
+    }
+    g_logSeen.emplace_back(key);
+    if (!dumping) --g_logLayoutLeft;
+
+    LogAt(1, "batch: %-6s %-30s tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f design=%.1f,%.1f..%.1f,%.1f (%+.0f px)",
+          rule.name, path.empty() ? "(no path)" : path.c_str(), texture, count,
+          raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1, shift);
+}
+
+void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
+    const size_t stride = strideBytes / sizeof(float);
+    const float invW = 1.0f / g_uiWidth;
+    float bx0 = FLT_MAX, by0 = FLT_MAX, bx1 = -FLT_MAX, by1 = -FLT_MAX;
+    float raw[4] = {FLT_MAX, FLT_MAX, -FLT_MAX, -FLT_MAX};
+    for (size_t i = 0; i < count; ++i) {
+        const float* v = verts + i * stride;
+        if (v[0] < raw[0]) raw[0] = v[0];
+        if (v[1] < raw[1]) raw[1] = v[1];
+        if (v[0] > raw[2]) raw[2] = v[0];
+        if (v[1] > raw[3]) raw[3] = v[1];
+        const float dx = v[0] * invW;
+        const float dy = v[1] * invW;
+        if (dx < bx0) bx0 = dx;
+        if (dx > bx1) bx1 = dx;
+        if (dy < by0) by0 = dy;
+        if (dy > by1) by1 = dy;
+    }
+
+    void* texture = tex::BoundTexture();
+    const std::string path = NormalisePath(tex::TexturePath(texture));
+    BatchRule rule = MatchBatch(path, bx0, by0, bx1, by1);
+    // On a `bars` frame the whole 2D layer is 4:3 art with black sides, so
+    // pulling a HUD piece to the physical screen edge would push it into the
+    // crop. Keep placement rules off the art (but let the `bars` rule itself
+    // keep matching, or the frame would toggle between cropped and not).
+    if ((g_pillarbox || g_pillarboxNext) && rule.name[0] != 'b') {
+        rule = BatchRule{};
+    }
+
+    float shift = g_uiBar;
+    float fillScale = 0.0f;
+    if (rule.name[0] == 'l') {          // left
+        shift = 0.0f;
+    } else if (rule.name[0] == 'r') {   // right
+        shift = 2.0f * g_uiBar;
+    } else if (rule.name[0] == 'o') {   // offset
+        shift = g_uiBar + rule.offset * g_uiHeight;
+    } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
+        fillScale = static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
+        shift = -rule.x0 * fillScale;
+    } else if (rule.name[0] == 'b') {   // bars
+        g_pillarboxNext = true;
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+        float* v = verts + i * stride;
+        const float dx = v[0] * invW;
+        const float dy = v[1] * invW;
+        v[0] = (fillScale > 0.0f) ? dx * fillScale + shift
+                                  : dx * g_uiHeight + shift;
+        v[1] = dy * g_uiHeight;
+    }
+
+    LogBatch(rule, path, texture, static_cast<int>(count), raw,
+             bx0, by0, bx1, by1, shift);
+}
+
+void ApplyWidescreen(const Plan& p) {
+    const bool wide = (Cfg().display.aspect == L"wide");
+    if (!wide) {
+        if (g_wide && patch::KnownRetail()) {
+            const float aspect = 4.0f / 3.0f;
+            patch::Write(VaToPtr(0x519338), &aspect, sizeof(aspect));
+        }
+        g_wide = false;
+        g_logLayoutLeft = 0;
+        return;
+    }
+
+    if (!patch::KnownRetail()) { g_wide = false; return; }
+
+    const float aspect = static_cast<float>(p.renderW) / p.renderH;
+    if (!patch::Write(VaToPtr(0x519338), &aspect, sizeof(aspect))) {
+        LogAt(0, "presentation: could not write the 3D aspect constant");
+        g_wide = false;
+        return;
+    }
+
+    const float widthScale  = static_cast<float>(p.renderW) / 640.0f;
+    const float heightScale = static_cast<float>(p.renderH) / 480.0f;
+    const float barPixels   = (static_cast<float>(p.renderW) -
+                               static_cast<float>(p.renderH) * 4.0f / 3.0f) * 0.5f;
+
+    g_uiWidth = widthScale;
+    g_uiHeight = heightScale;
+    g_uiBar = barPixels;
+    g_renderW = p.renderW;
+    g_wide = true;
+
+    g_logLayoutLeft = g_wide ? Cfg().hud.logLayout : 0;
+    g_logFrom = Cfg().hud.logFrom;
+    g_logSeen.clear();
+
+    LogAt(1, "presentation: wide %dx%d aspect=%.5f, 2D %dx%d scale=%.4f (%d px bars)",
+          p.renderW, p.renderH, aspect, p.renderW,
+          static_cast<int>(heightScale * 480.0f), heightScale,
+          static_cast<int>(barPixels + 0.5f));
+    if (g_wide && !Cfg().hud.rules.empty()) {
+        LogAt(1, "presentation: %d HUD rule(s) from [HUD]",
+              static_cast<int>(Cfg().hud.rules.size()));
+    }
+    if (g_wide && g_logLayoutLeft > 0) {
+        LogAt(1, "presentation: logging up to %d distinct 2D batches for [HUD]",
+              g_logLayoutLeft);
+    }
 }
 
 void MonitorRect(HWND hwnd, bool workArea, int* x, int* y, int* w, int* h) {
@@ -430,7 +680,7 @@ void WriteBmp(const wchar_t* path, const void* bits, int pitch, int w, int h) {
     CloseHandle(f);
 }
 
-void CaptureBackbuffer(void* back) {
+void CaptureBackbuffer(void* back, const wchar_t* path) {
     if (!back) return;
     auto lock = reinterpret_cast<SurfaceLockFn>((*(void***)back)[9]);
     auto unlock = reinterpret_cast<SurfaceUnlockFn>((*(void***)back)[10]);
@@ -442,11 +692,9 @@ void CaptureBackbuffer(void* back) {
               static_cast<unsigned long>(hr));
         return;
     }
-    WriteBmp(Cfg().display.captureFile.c_str(), lr.pBits, lr.Pitch,
-             g_plan.backW, g_plan.backH);
+    WriteBmp(path, lr.pBits, lr.Pitch, g_plan.backW, g_plan.backH);
     unlock(back);
-    LogAt(1, "capture: wrote %ls (%dx%d)", Cfg().display.captureFile.c_str(),
-          g_plan.backW, g_plan.backH);
+    LogAt(1, "capture: wrote %ls (%dx%d)", path, g_plan.backW, g_plan.backH);
 }
 
 // ---------------------------------------------------------------------------
@@ -492,7 +740,8 @@ void ReleasePixelShader(void* device) {
     g_pixelShaderTried = false;
 }
 
-void DrawTexQuad(void* device, int x, int y, int w, int h, void* tex) {
+void DrawTexQuad(void* device, int x, int y, int w, int h, void* tex,
+                 float u0 = 0.0f, float u1 = 1.0f) {
     DWORD rsZ = 0, rsZW = 0, rsAB = 0, rsAT = 0, rsCull = 0, rsLight = 0, rsFog = 0;
     DWORD cOp = 0, cArg1 = 0, aOp = 0, aArg1 = 0;
     DWORD mag = 0, min = 0, mip = 0, aniso = 0;
@@ -575,10 +824,10 @@ void DrawTexQuad(void* device, int x, int y, int w, int h, void* tex) {
     const float fw = static_cast<float>(w);
     const float fh = static_cast<float>(h);
     const QuadVertex verts[4] = {
-        { fx,      fy,      0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 0.0f },
-        { fx + fw, fy,      0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 0.0f },
-        { fx,      fy + fh, 0.0f, 1.0f, 0xFFFFFFFFu, 0.0f, 1.0f },
-        { fx + fw, fy + fh, 0.0f, 1.0f, 0xFFFFFFFFu, 1.0f, 1.0f },
+        { fx,      fy,      0.0f, 1.0f, 0xFFFFFFFFu, u0, 0.0f },
+        { fx + fw, fy,      0.0f, 1.0f, 0xFFFFFFFFu, u1, 0.0f },
+        { fx,      fy + fh, 0.0f, 1.0f, 0xFFFFFFFFu, u0, 1.0f },
+        { fx + fw, fy + fh, 0.0f, 1.0f, 0xFFFFFFFFu, u1, 1.0f },
     };
 
     auto begin = Dev<BeginSceneFn>(d3d8::kSlotBeginScene);
@@ -638,7 +887,25 @@ void Blit(void* device, void* back) {
         dw = g_plan.backW;
         dh = g_plan.backH;
     }
-    DrawTexQuad(device, dx, dy, dw, dh, g_offTex);
+
+    // A `bars` rule means the frame is 4:3 art over the game's own clear
+    // colour (town map, event backdrops, guild/selection screens). Keep only
+    // the centre 4:3 slice of the offscreen so BarsColor fills the sides
+    // instead of that clear colour. Everything drawn in 2D design space is
+    // already inside the slice, so nothing is clipped.
+    float u0 = 0.0f;
+    float u1 = 1.0f;
+    if (g_wide && (g_pillarbox || g_pillarboxNext) && g_plan.renderW > 0) {
+        const int slice = g_plan.renderH * 4 / 3;
+        const int left = (g_plan.renderW - slice) / 2;
+        if (left > 0) {
+            dx = (g_plan.backW - g_plan.renderW) / 2 + left;
+            dw = slice;
+            u0 = static_cast<float>(left) / g_plan.renderW;
+            u1 = static_cast<float>(left + slice) / g_plan.renderW;
+        }
+    }
+    DrawTexQuad(device, dx, dy, dw, dh, g_offTex, u0, u1);
 }
 
 void LimitFps() {
@@ -700,7 +967,14 @@ Plan MakePlan(const PresentParams8* game, HWND hwnd) {
     // Largest 4:3 area that fits the backbuffer. The game's UI and projection
     // are both 4:3; the offscreen keeps them correct and the blit decides
     // whether the result is letterboxed or stretched.
-    if (p.backW * 3 >= p.backH * 4) {
+    //
+    // Aspect=wide instead renders the 3D scene at the full backbuffer aspect
+    // and centres the 4:3 2D layer over it (see ApplyWidescreen). Backbuffers
+    // narrower than 4:3 have nothing to widen, so they keep the 4:3 fit.
+    if (d.aspect == L"wide" && p.backW * 3 >= p.backH * 4) {
+        p.renderW = p.backW;
+        p.renderH = p.backH;
+    } else if (p.backW * 3 >= p.backH * 4) {
         p.renderH = p.backH;
         p.renderW = (p.backH * 4) / 3;
     } else {
@@ -725,7 +999,10 @@ Plan MakePlan(const PresentParams8* game, HWND hwnd) {
     p.params.EnableAutoDepthStencil = TRUE;
     // D3D8 defines only LOCKABLE_BACKBUFFER; drop the game's fullscreen-only bits.
     // Capturing the final image needs a lockable back buffer.
-    p.params.Flags = (Cfg().display.captureFrame > 0) ? 0x1u : 0u;
+    // A lockable backbuffer is needed to read pixels back, for both the
+    // scheduled captures and the hot-capture trigger.
+    p.params.Flags = (Cfg().display.captureFrame > 0 ||
+                      !Cfg().display.captureTrigger.empty()) ? 0x1u : 0u;
 
     return p;
 }
@@ -766,13 +1043,14 @@ void OnDeviceCreated(void* device, const Plan& plan, HWND hwnd) {
     }
 
     WriteGameSize(plan.renderW, plan.renderH);
+    ApplyWidescreen(plan);
     g_renderVp = {0, 0, static_cast<DWORD>(plan.renderW),
                   static_cast<DWORD>(plan.renderH), 0.0f, 1.0f};
     g_fullVp = {0, 0, static_cast<DWORD>(plan.backW),
                 static_cast<DWORD>(plan.backH), 0.0f, 1.0f};
     BindOffscreen(device);
 
-    LogAt(1, "presentation: %ls %dx%d, 4:3 render %dx%d, aspect=%ls, vsync=%d, bars=0x%06lX",
+    LogAt(1, "presentation: %ls %dx%d, render %dx%d, aspect=%ls, vsync=%d, bars=0x%06lX",
           plan.borderless ? L"borderless" : L"windowed", plan.backW, plan.backH,
           plan.renderW, plan.renderH, Cfg().display.aspect.c_str(),
           Cfg().display.vsync ? 1 : 0,
@@ -820,6 +1098,7 @@ void OnResetDone(void* device) {
         return;
     }
     WriteGameSize(g_plan.renderW, g_plan.renderH);
+    ApplyWidescreen(g_plan);
     g_renderVp = {0, 0, static_cast<DWORD>(g_plan.renderW),
                   static_cast<DWORD>(g_plan.renderH), 0.0f, 1.0f};
     g_fullVp = {0, 0, static_cast<DWORD>(g_plan.backW),
@@ -853,6 +1132,7 @@ bool RebuildPresentation(void* device) {
         return false;
     }
     WriteGameSize(g_plan.renderW, g_plan.renderH);
+    ApplyWidescreen(g_plan);
     g_renderVp = {0, 0, static_cast<DWORD>(g_plan.renderW),
                   static_cast<DWORD>(g_plan.renderH), 0.0f, 1.0f};
     g_fullVp = {0, 0, static_cast<DWORD>(g_plan.backW),
@@ -885,7 +1165,8 @@ bool ResetDeviceNow(void* device, const char* why) {
     // the capture path to LockRect the backbuffer. Keep it when capturing, and
     // drop it only on the retry if a driver rejects it on Reset.
     PresentParams8 p = g_plan.params;
-    p.Flags = (Cfg().display.captureFrame > 0) ? 0x1u : 0u;
+    p.Flags = (Cfg().display.captureFrame > 0 ||
+               !Cfg().display.captureTrigger.empty()) ? 0x1u : 0u;
     HRESULT rh = reset(device, &p);
     if (FAILED(rh) && p.Flags != 0) {
         PresentParams8 p2 = p;
@@ -965,6 +1246,7 @@ void BeforePresent(void* device) {
     if (!g_active || !device) return;
     ++g_presents;
     ++g_totalPresents;
+    if (g_dumpFrames > 0) --g_dumpFrames;
     if (!g_offSurf) { LimitFps(); return; }
 
     // A twice-per-second heartbeat so external scripts can drive input by game
@@ -1024,13 +1306,49 @@ void BeforePresent(void* device) {
     }
 
     Blit(device, back);
+    // Hand this frame's finding to the next frame, which needs it before its
+    // background batch has been drawn.
+    g_pillarbox = g_pillarboxNext;
+    g_pillarboxNext = false;
 
     // The backbuffer must be unbound before it can be locked.
     BindOffscreen(device);
-    if (Cfg().display.captureFrame > 0 && !g_captured &&
-        g_totalPresents >= static_cast<uint64_t>(Cfg().display.captureFrame)) {
-        g_captured = true;
-        CaptureBackbuffer(back);
+    const auto& captureFrames = Cfg().display.captureFrames;
+    if (Cfg().display.captureFrame > 0 && !captureFrames.empty()) {
+        while (g_captureIndex < captureFrames.size() &&
+               g_totalPresents >=
+                   static_cast<uint64_t>(captureFrames[g_captureIndex])) {
+            const int frame = captureFrames[g_captureIndex];
+            std::wstring path = Cfg().display.captureFile;
+            if (captureFrames.size() > 1) {
+                const size_t dot = path.find_last_of(L'.');
+                const std::wstring suffix = L"_" + std::to_wstring(frame);
+                path = (dot == std::wstring::npos)
+                           ? path + suffix
+                           : path.substr(0, dot) + suffix + path.substr(dot);
+            }
+            g_captured = true;
+            CaptureBackbuffer(back, path.c_str());
+            BeginLayoutDump("scheduled capture");
+            ++g_captureIndex;
+        }
+    }
+
+    // Hot capture: a human presses a marker key, the harness drops a trigger
+    // file, and the next frame is written out. The frame on disk is exactly the
+    // one the person was looking at, so no replay has to reproduce it.
+    const std::wstring& trigger = Cfg().display.captureTrigger;
+    if (!trigger.empty() && (g_totalPresents % 6) == 0 &&
+        GetFileAttributesW(trigger.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        DeleteFileW(trigger.c_str());
+        std::wstring path = Cfg().display.captureFile;
+        const size_t dot = path.find_last_of(L'.');
+        const std::wstring suffix = L"_hot" + std::to_wstring(g_hotCaptures++);
+        path = (dot == std::wstring::npos)
+                   ? path + suffix
+                   : path.substr(0, dot) + suffix + path.substr(dot);
+        CaptureBackbuffer(back, path.c_str());
+        BeginLayoutDump("hot capture");
     }
     ReleaseObj(back);
 
@@ -1080,6 +1398,32 @@ void BeforeSetViewport(DWORD* frame) {
     frame[2] = reinterpret_cast<DWORD>(&g_renderVp);
 }
 
+// Wide mode: rewrite a 2D vertex batch before the driver sees it. Called from
+// the DrawPrimitiveUP device hook, which covers Flush2D and the direct rotated
+// sprite submissions (clock wheel/hand) alike.
+void OnDrawPrimitiveUP(DWORD* frame) {
+    if (!g_wide || !frame) return;
+    if ((g_currentFvf & d3d8::kFvfXyzRhw) == 0) return;
+
+    const DWORD type = frame[2];
+    const DWORD prims = frame[3];
+    void* data = reinterpret_cast<void*>(frame[4]);
+    const DWORD stride = frame[5];
+    if (!data || stride != kVertexStride) return;
+
+    size_t count = 0;
+    if (type == 4) {          // D3DPT_TRIANGLELIST
+        count = static_cast<size_t>(prims) * 3;
+    } else if (type == 5 || type == 6) {  // TRIANGLESTRIP / TRIANGLEFAN
+        count = static_cast<size_t>(prims) + 2;
+    } else {
+        return;
+    }
+    if (count < 3 || count > 20000) return;
+
+    Transform2DBatch(static_cast<float*>(data), count, stride);
+}
+
 void BeforeDraw(int slot) {
     (void)slot;
     if (!g_active || !Cfg().filtering.enable) return;
@@ -1090,13 +1434,15 @@ void BeforeDraw(int slot) {
     // The FVF split only knows screen-space (XYZRHW) vs transformed geometry.
     // Texture class adds the axis FancyScreenPatch exposed (shop items, sprites,
     // mesh textures): character/item billboards and mesh models are all
-    // transformed draws, so Mode3D alone cannot tell them apart.
+    // transformed draws, so Mode3D alone cannot tell them apart.  But item
+    // icons and the item window itself are 2D UI draws that also bind
+    // bmp/item textures — they need the same class check.
     const tex::FilterClass cls = tex::BoundFilterClass();
     const std::wstring* mode = nullptr;
     const char* label = nullptr;
     bool* logged = nullptr;
 
-    if (!is2d) {
+    if (!is2d || cls == tex::FilterClass::Item) {
         if (cls == tex::FilterClass::Character && !f.modeSprites.empty()) {
             mode = &f.modeSprites; label = "sprite"; logged = &g_loggedFilterSprite;
         } else if (cls == tex::FilterClass::Item && !f.modeItems.empty()) {

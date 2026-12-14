@@ -44,18 +44,13 @@ const char* kManifest = R"json({
   "sheet_size": [512, 1024],
   "cell": [128, 128],
   "tile": 32,
-  "character": 0,
-  "formdata_offset": 0,
-  "front_column": 1,
+  "side_split": true,
   "atlas_grid": {"cell": [96, 96], "cols": 10, "rows": 5, "size": [960, 480], "align": 16},
   "frames": {
     "16": {
-      "frame": 16,
       "atlas": [22, 7, 52, 82],
       "cell_offset": [41, 42],
       "size": [52, 82],
-      "label": "\u5f85\u6a5f0[0]",
-      "label_en": "idle 0[0]",
       "flip": false,
       "fragments": [
         {"tile": 96, "part": 4, "src": [0, 192, 32, 32], "dst": [0, 32, 32, 32]},
@@ -67,7 +62,6 @@ const char* kManifest = R"json({
       ]
     },
     "17": {
-      "frame": 17,
       "atlas": [84, 7, 51, 83],
       "cell_offset": [41, 41],
       "size": [51, 83],
@@ -80,7 +74,10 @@ const char* kManifest = R"json({
   "animations": [
     {"name": "\u5f85\u6a5f0\u4e0b", "name_en": "idle 0", "dirs": ["down"],
      "lines": [[16, 0, 8, 0, 8, 10], [17, 1, 9, 1, 9, 10]]}
-  ]
+  ],
+  "frame_overrides": {
+    "56": {"image": "strip.png", "cell": 0, "like": 16}
+  }
 })json";
 
 }  // namespace
@@ -106,12 +103,24 @@ int main(int argc, char** argv) {
     if (!a) return 1;
 
     Check(a->cellW == 128 && a->cellH == 128, "cell size 128x128");
-    Check(a->frontColumn == 1, "front_column 1");
+    Check(a->sideSplit, "side_split opt-in parsed");
+    Check(a->animations.size() == 1, "animations table parsed");
+    if (a->animations.size() == 1) {
+        const auto& anim = a->animations[0];
+        Check(anim.lines.size() == 2, "animation has two lines");
+        if (anim.lines.size() == 2) {
+            Check(anim.lines[0][0] == 16 && anim.lines[0][4] == 8 &&
+                  anim.lines[0][5] == 10,
+                  "animation line 0 frame ids + delay");
+            Check(anim.lines[1][0] == 17 && anim.lines[1][4] == 9,
+                  "animation line 1 frame ids");
+        }
+    }
     Check(a->sheetW == 960 && a->sheetH == 480,
           "atlas dims come from atlas_grid.size (960x480), not retail sheet_size");
     Check(a->retailW == 512 && a->retailH == 1024,
           "retail sheet dims kept from sheet_size (512x1024)");
-    Check(a->frames.size() == 2, "two frames parsed");
+    Check(a->frames.size() == 3, "two frames + one like-derived frame parsed");
 
     const rec2::sprite::Frame* f16 = nullptr;
     {
@@ -146,6 +155,28 @@ int main(int argc, char** argv) {
     }
     Check(f17 != nullptr && f17->flip, "frame 17 present and mirrored");
 
+    // "like" lets an override add a new frame id that reuses another frame's
+    // geometry, so the .idx can point at an id retail never used.
+    const rec2::sprite::Frame* f56 = nullptr;
+    {
+        auto it = a->frames.find(56);
+        if (it != a->frames.end()) f56 = &it->second;
+    }
+    Check(f56 != nullptr, "like-derived frame 56 present");
+    if (f56 && f16) {
+        Check(f56->frame == 56, "like-derived frame keeps its own id");
+        Check(f56->atlas[0] == f16->atlas[0] && f56->atlas[1] == f16->atlas[1] &&
+              f56->atlas[2] == f16->atlas[2] && f56->atlas[3] == f16->atlas[3],
+              "like-derived frame inherits atlas rect");
+        Check(f56->cellOffset[0] == f16->cellOffset[0] &&
+              f56->cellOffset[1] == f16->cellOffset[1],
+              "like-derived frame inherits cell offset");
+        Check(f56->fragments.size() == f16->fragments.size(),
+              "like-derived frame inherits fragments");
+    }
+    Check(a->overrides.count(56) == 1 && a->overrides.at(56).cell == 0,
+          "frame 56 override registered");
+
     // A slot with no pair must not crash and must return null.
     rec2::sprite::ClearCache();
     Check(rec2::sprite::AtlasForSlot(63) == nullptr, "empty slot returns null");
@@ -170,9 +201,9 @@ int main(int argc, char** argv) {
         Check(ok, "real manifest parses");
         if (ok) {
             Check(real.frames.size() >= 40, "real manifest has many frames");
-            std::printf("  real: frames=%zu cell=%dx%d front=%d atlas=%dx%d\n",
+            std::printf("  real: frames=%zu cell=%dx%d atlas=%dx%d\n",
                         real.frames.size(), real.cellW, real.cellH,
-                        real.frontColumn, real.sheetW, real.sheetH);
+                        real.sheetW, real.sheetH);
             auto it = real.frames.find(16);
             if (it != real.frames.end()) {
                 const rec2::sprite::Frame& f = it->second;

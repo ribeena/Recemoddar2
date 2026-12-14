@@ -1,7 +1,9 @@
 #pragma once
 
 #include <windows.h>
+
 #include <string>
+#include <vector>
 
 namespace rec2 {
 
@@ -14,7 +16,9 @@ struct DisplayConfig {
     int width = 0;
     int height = 0;
 
-    // "game" = render 4:3 and letterbox/pillarbox; "stretch" = fill the window.
+    // "game" = render 4:3 and letterbox/pillarbox; "stretch" = fill the window
+    // (distorts); "wide" = render the 3D scene at the window aspect and centre
+    // the 4:3 2D layout over it.
     std::wstring aspect = L"game";
 
     bool vsync = true;
@@ -22,8 +26,16 @@ struct DisplayConfig {
     DWORD barsColor = 0x000000;   // 0x00RRGGBB
 
     // One-shot backbuffer capture for automated verification (0 = off).
+    // `captureFrames` may hold several present indices; each capture gets a
+    // `_<frame>` suffix so one replay run can sample multiple screens.
     int captureFrame = 0;
+    std::vector<int> captureFrames;
     std::wstring captureFile = L"recemoddar2_capture.bmp";
+
+    // Hot capture trigger: while this file exists, the next presented frame is
+    // captured and the file is deleted. Lets a human recording session (or a
+    // test harness) grab exactly the frame they are looking at.
+    std::wstring captureTrigger;
 
     // The game's window class attaches a menu bar ("File"). In our window modes:
     //   "hide" = detach it, "show" = leave it, "alt" = detach, show while Alt is held.
@@ -119,8 +131,52 @@ struct ModelsConfig {
     std::wstring toggleKey;
 };
 
-struct SpritesConfig {
-    // Draw character-sprite frames from an atlas pair (overrides/chr/chrNN.png
+// One [HUD] line: either an asset-path substring or a design-space rect, and
+// its anchor. Anchors are horizontal only (wide mode always fills the frame's
+// height). Rules are matched once per 2D vertex batch, so a text run or a
+// rotating sprite is never split down the middle:
+//   left / right = pull the batch to that screen edge
+//   centre       = keep the batch on the centred 4:3 canvas (the default)
+//   <number>     = explicit design-unit delta on top of the centred position
+//   fill         = stretch the batch across the full frame width (backgrounds,
+//                  event letterbox bars), keeping its vertical scale
+//   bars         = keep the batch centred and pillarbox the whole frame at
+//                  BarsColor (retail 4:3 screens with in-design markers)
+struct HudRule {
+    // Path form: lower-case asset-path substring (ANSI). Empty for rect rules.
+    std::string match;
+
+    // Rect form (`@x0,y0,x1,y1`): match when the batch's centre lies inside.
+    bool byRect = false;
+    float x0 = 0.0f;
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+
+    // Optional `w<units>` on either key: also require the batch to be at least
+    // this wide in design units. Separates a full-width letterbox bar from a
+    // small HUD sprite that happens to sit in the same band.
+    float minW = 0.0f;
+
+    std::wstring anchor;   // left | right | centre | fill | bars | offset
+    float offset = 0.0f;   // design units, only for the numeric form
+};
+
+// Widescreen HUD pass: per-batch anchoring of the 2D layer.
+struct HudConfig {
+    // 0 = off; N = log the first N *distinct* 2D batches (caller address,
+    // asset path and 640x480-space bounds) so rules can be written from real
+    // data.
+    int logLayout = 0;
+
+    // Only start logging once this many frames have been presented, so the
+    // title/menu animation does not fill the budget before gameplay.
+    int logFrom = 0;
+
+    std::vector<HudRule> rules;  // file order; first match wins
+};
+
+struct SpritesConfig {    // Draw character-sprite frames from an atlas pair (overrides/chr/chrNN.png
     // + .json, the chr_unpack.py authoring format) instead of the retail sheet.
     // The atlas may contain appended frames (ids the retail .idx never
     // references), which formdata has no data for and would otherwise not draw.
@@ -148,6 +204,7 @@ struct Config {
     TexturesConfig textures;
     ModelsConfig models;
     SpritesConfig sprites;
+    HudConfig hud;
 };
 
 // Loads the ini once, deriving the exe directory. Safe to call from DllMain.

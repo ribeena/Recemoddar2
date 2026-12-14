@@ -89,6 +89,98 @@ layer** by the per-class first-draw log:
 reliable proof that each override reaches its draw path.) `Mode=game` presented
 1,200 frames in pass-through.
 
+### Widescreen (`Aspect=wide`)
+
+`Aspect=wide` renders the 3D scene at the full backbuffer aspect and lets the
+engine widen the projection, while the 640×480 2D layout keeps its retail
+vertical scale and starts out centred over the scene:
+
+- the aspect float at `0x519338` is written to `render_width / render_height`,
+  so the projection builder sees 16:9/21:9 instead of `1.3333333`;
+- the backbuffer is the offscreen (no 4:3 round trip), so the blit is 1:1;
+- the finished 2D vertices are rewritten at the device seam
+  (`DrawPrimitiveUP`, slot 72). The engine has already multiplied every 2D
+  vertex by `render_width / 640` on **both** axes, so that one place sees a
+  coherent 4:3 layer however it was built — `Flush2D` batches, glyph runs and
+  the direct rotated-sprite drawer (clock wheel/hand) alike. Without this a wide
+  frame would show a 1280×960 2D layer.
+
+The mapping is `x' = x / widthScale * heightScale + shift` and
+`y' = y / widthScale * heightScale`, with
+`widthScale = renderW / 640`, `heightScale = renderH / 480` and `shift` chosen
+per `[HUD]` rule (`barPixels` for `centre`, `0` for `left`, `2 * barPixels` for
+`right`).
+
+### HUD anchoring (`[HUD]`)
+
+The 640×480 2D layer is centred by default, so corner HUD items sit at the edge
+of that canvas rather than the real screen edge. `[HUD]` pulls individual
+**flush batches** outward or stretches them across the frame, without touching
+the engine's own layout constants:
+
+```ini
+[HUD]
+; <asset path substring>   = left | right | centre | fill | bars | <design units>
+; @x0,y0,x1,y1             = left | right | centre | fill | bars | <design units>
+; either key may carry a width floor: ... w<design units>
+worldmap_nomal        = bars              ; town-map art stays 4:3, sides black
+boukenguild_bg        = bars              ; adventurer guild / selection screens
+bmp/ivent/bg_         = bars              ; event / cutscene backdrops
+bmp/system.bmp        = fill              ; cinematic bars span the full width
+@0,0,640,40 w400      = fill              ; event letterbox bar (top)
+@0,440,640,480 w400   = fill              ; event letterbox bar (bottom)
+@0,0,260,120          = left              ; day clock + pix counter
+@0,400,240,480        = left              ; merchant level bar
+@420,400,640,480      = right             ; gold / till display
+```
+
+- **Path keys** match the asset path `LoadImage` saw (`bmp\item_win.tga`), so
+  they are stable across screens that share a sheet.
+- **`@rect` keys** match when the batch's *centre* is inside the 640×480 design
+  rect. The retail HUD draws most of its pieces from one shared sheet
+  (`bmp\item_win.tga`), so rects are the practical key for it.
+- **`w<number>`** on either key rejects batches narrower than that many design
+  units. It separates a full-width letterbox bar from a small sprite that
+  happens to sit in the same strip. (`>=` is not usable: the ini parser splits
+  key and value at the first `=`.)
+- `left` drops the centring shift so the batch sits at the real left edge;
+  `right` adds another pillarbox width so it reaches the real right edge;
+  `centre` keeps the centred default (use it to exempt a path from a broader
+  rule); a number is a nudge in design units.
+- `fill` ignores the centring shift and stretches the batch's design width
+  across `renderW`, keeping the vertical scale. Art authored at 16:9 (a mod's
+  replacement background, event bars) fills the frame instead of leaving the
+  game's clear colour in the side bars.
+- `bars` keeps the batch centred and marks the whole frame as a 4:3 screen: the
+  blit then keeps only the centre 4:3 slice of the rendered frame, so
+  `BarsColor` fills the sides instead of the game's per-screen clear colour.
+  Use it for retail 4:3 art whose other elements (map markers, window frames)
+  are positioned in the same design space and would drift if the art were
+  stretched. On a `bars` frame the placement rules are ignored, so `left` /
+  `right` do not push HUD pieces into the crop. A HUD batch can be submitted
+  before the background one, so the decision is carried into the next frame;
+  a steady screen settles after one frame.
+- **Rules are evaluated per batch**, not per quad, so text runs and rotated
+  sprites are never split. They are first-match-wins in file order.
+
+The sample rules ship active, so `Aspect=wide` anchors the shop HUD without
+extra configuration.
+
+To discover keys and rects, run once with `[Widescreen] LogLayout=800` (and
+`LogFrom=600` to skip the title) and copy the `batch:` lines from the log. A
+capture writes the same listing for the frame it wrote (`--- layout dump ---`),
+so screenshots and log entries line up:
+
+```
+[1] batch: left   bmp/item_win.tga   tex=173C3310 n=6 raw=0,608..584,944 design=0.0,405.3..389.3,629.3 (+160 px)
+```
+
+`n` is the vertex count, `raw` the screen-pixel bounds as the engine drew them,
+`design` the same bounds divided by `widthScale` (back into 640×480 units), and
+`(+160 px)` the shift the rule applied. Screens whose text comes from font
+atlases have no path; those batches log as `(no path)` and can only be matched
+by `@rect`.
+
 ## What Phase 3 proves
 
 Texture replacement at the **device layer**, with the engine's image struct
@@ -375,6 +467,27 @@ powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
   -CaptureFrame 1200 -Replay tests\replays\shop.txt
 ```
 
+Recording only captures what the *driver* reports, which is the raw keyboard of
+the foreground window. The harness re-asserts focus every few seconds and says so
+in its output; if the log stays empty the window never had focus. Because a long
+route can drift (load times differ), **press F10 on any screen worth keeping**
+while recording: the harness sees the key in the edge log, drops a
+`capture.now` trigger, and the proxy writes `recemoddar2_capture_hot<N>.bmp` for
+the frame on screen. That is the reliable way to grab an exact screen without
+replaying to it.
+
+Multi-screen sweeps use a frame list: `-CaptureFrames "8300,8400,..."` writes
+`recemoddar2_capture_<frame>.bmp` for each present index. Each capture also dumps
+the batches of that frame into the log (`--- layout dump ---`), so an image and
+its `[HUD]` data always match. Helpers:
+
+- `tests/cut_replay.py <src> <ms> <dst>` truncates a recording so a run parks on
+  one screen instead of replaying the whole tour;
+- `tests/capture_sheet.ps1 -Pattern '<glob>' -Out sheet.png` tiles captures into
+  one labelled contact sheet for triage;
+- `tests/hud_sweep.ps1 -Log recemoddar2.log` prints, per captured frame, the
+  rules that fired and every path-backed full-width batch (the `fill` suspects).
+
 The default test folder is `D:\Modding\Recettear\v2test`; it is recreated on each run and
 can be deleted freely. The script refuses to run unless `recettear.exe` is exactly
 5,268,554 bytes (retail 1.108).
@@ -400,6 +513,92 @@ different folder, or set `Enable=0` to disable. For a test run, pass
 `-ModsDir <folder>` to `run_in_game.ps1`; it is copied into the clean install's
 `mods\`.
 
+## Character sprite atlases (Phase 5)
+
+Enable with `[Sprites] Enable=1`. A character slot is overridden by a manifest
+pair, searched as `<exe>\overrides\chr\chrNN.json` then
+`<exe>\mods\chr\chrNN.json`:
+
+```
+mods\chr\chr00.json                  # frames, overrides and the animation table
+mods\bmp\chr\chr00.png               # the atlas the manifest's frames refer to
+mods\bmp\chr\chr00_run_right.png     # optional per-frame override art
+```
+
+The manifest is the **single source of truth**. It carries three things:
+
+- `frames` + `atlas_grid` / `sheet_size` — retail geometry (rect, cell offset,
+  fragments), generated once by `tools/chr_unpack.py`.
+- `frame_overrides` — replacement art for a frame id. `"like": 40` copies frame
+  40's retail geometry, so a modder can add a brand-new frame id without
+  hand-writing the packing. `"key": [r,g,b]` keys a solid background out
+  (border-connected pixels only, so white eye highlights survive); omit it for
+  a transparent PNG. An override cell is placed centred horizontally and
+  bottom-aligned in the retail cell, the same for every frame and strip, so
+  poses don't jitter and run → idle doesn't jump. Author each cell with the
+  character standing on the cell's bottom edge (retail leaves ~8 px margin).
+- `animations` — the `.idx` block table itself (each row is five frame ids plus
+  a delay). The DLL applies this to the in-memory `.idx` record at first draw,
+  so **you never edit `idx/recette.idx`**: edit the frame ids in the manifest.
+  (A manifest with no `animations` falls back to a loose `idx/<name>` file.)
+
+`formdata.bin` and the archive are never rewritten — fragment counts/starts are
+extended in memory, so new frame ids can use tiles the retail sheet never
+referenced.
+
+### Adding a left-facing idle beside a right-only run
+
+Retail authors side art facing **left**; the engine mirrors it for the other
+facing. Both facings read the same `.idx` side column, so to change only one,
+set `"side_split": true` in the manifest. The DLL then plays the unmirrored
+(left) facing from `.idx` column 2 and the mirrored (right) facing from column 4.
+
+1. Save a strip in `mods/bmp/chr/`, one 96×96 cell per frame (4 cells =
+   384×96 for a 4-line idle), authored left-facing.
+2. Add frames that inherit retail geometry, choosing free frame ids:
+
+   ```json
+   "frame_overrides": {
+     "60": {"image": "chr00_idle_left.png", "cell": 0, "like": 8},
+     "61": {"image": "chr00_idle_left.png", "cell": 1, "like": 9},
+     "62": {"image": "chr00_idle_left.png", "cell": 2, "like": 10},
+     "63": {"image": "chr00_idle_left.png", "cell": 3, "like": 11}
+   }
+   ```
+
+   `like` 8–11 are the retail side-idle frames. Add `"key": [255,255,255]`
+   (or `[0,255,0]` for retail green) only if the PNG is not transparent.
+
+3. In `animations`, open the idle block and change the **third** number of
+   each row (column 2, the unmirrored side) to the new ids. Leave the fifth
+   number (column 4, the mirrored side) at the retail frames:
+
+   ```json
+   "lines": [
+     [16, 0, 60, 0, 8, 10],
+     [17, 1, 61, 1, 9, 10],
+     [18, 2, 62, 2, 10, 10],
+     [19, 3, 63, 3, 11, 10]
+   ]
+   ```
+
+4. Stage and check the log:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 `
+     -Sprites 1 -SpritesDebug 1 -ModsDir tests\mods_atlas -NoLaunch
+   ```
+
+   `sprites: applied manifest animations slot 0 (7 block(s), …)` confirms the
+   JSON table is live. Then `dir 7 … col 2 -> frame 60..63` is new left idle
+   and `dir 2 … col 4 -> frame 8..11` is retail right idle.
+
+Column 2 is shared with the diagonal facings (the engine maps two diagonals to
+the same column), so the new art also appears on those; retail already reuses
+the side frames there. The rebuilt sheet is 512×1024 (512 tiles); new frames
+consume about 26 tiles each, so the current test set has room for roughly 20
+more before the sheet itself would need to grow (not supported yet).
+
 ## Configuration
 
 `recemoddar2.ini`:
@@ -412,12 +611,15 @@ different folder, or set `Enable=0` to disable. For a test run, pass
 | `[Proxy] EnableDeviceHooks` | `1` install hooks, `0` pure pass-through |
 | `[Display] Mode` | `game` (pass-through), `windowed`, `borderless` |
 | `[Display] Width`/`Height` | window/backbuffer size (`0` = game default) |
-| `[Display] Aspect` | `game` (4:3 pillarbox/letterbox), `stretch` (fill) |
+| `[Display] Aspect` | `game` (4:3 pillarbox/letterbox), `stretch` (fill), `wide` (full-aspect 3D + rewritten 2D) |
 | `[Display] VSync` | `1` uses a vsynced swap effect |
 | `[Display] FPSCap` | `0` = uncapped, otherwise a frame-rate limit |
 | `[Display] BarsColor` | letterbox/pillarbox colour, `RRGGBB` |
-| `[Display] CaptureFrame` | write one backbuffer BMP at this present index (`0` = off) |
-| `[Display] CaptureFile` | capture path |
+| `[Display] CaptureFrame` | write backbuffer BMPs at these present indices — one index or a comma list (`0` = off) |
+| `[Display] CaptureFile` | capture path (multi-frame captures get a `_<frame>` suffix) |
+| `[Display] CaptureTrigger` | file path polled every few frames; when it exists the current frame is written and the file deleted (hot capture, used by `-Record`) |
+| `[Widescreen] LogLayout` | log this many distinct flush batches (`0` = off) |
+| `[Widescreen] LogFrom` | skip batches before this present index |
 | `[Display] MenuBar` | `alt` (hide, show while Alt held), `hide`, `show` |
 | `[Display] TestRecreateAt` | rebuild the offscreen at this present index (`0` = off) |
 | `[Display] TestResetAt` | force a device `Reset` at this present index (`0` = off); blocked while the game's pause/echo RTs are alive, so expect failure mid-screen |

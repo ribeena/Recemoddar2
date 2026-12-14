@@ -37,6 +37,9 @@ void BeforeDraw(int slot);
 // SetVertexShader also carries the fixed-function FVF; used to tell 2D from 3D.
 void OnSetFvf(DWORD fvf);
 
+// DrawPrimitiveUP: rewrite the 2D vertex batch for wide mode before submission.
+void OnDrawPrimitiveUP(DWORD* frame);
+
 bool Active();
 
 } // namespace present

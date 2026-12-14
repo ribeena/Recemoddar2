@@ -153,8 +153,8 @@ static HRESULT WINAPI Hook_CreateTexture(void* self, UINT width, UINT height,
 
     const HRESULT hr = g_realCreateTexture(self, width, height, levels, usage,
                                            format, pool, outTexture);
-    if (SUCCEEDED(hr) && outTexture && *outTexture && gameRenderTarget) {
-        LogAt(2, "CreateTexture: game RT texture = %p", *outTexture);
+    if (SUCCEEDED(hr) && outTexture && *outTexture) {
+        LogAt(2, "CreateTexture -> %p", *outTexture);
     }
     return hr;
 }

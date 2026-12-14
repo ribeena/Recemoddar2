@@ -24,9 +24,13 @@ param(
     [int]$Height    = 0,
     [string]$Aspect = "game",
     [int]$CaptureFrame = 0,
+    [string]$CaptureFrames = "",
     [int]$TestRecreateAt = 0,
     [int]$TestResetAt = 0,
     [int]$LogLevel  = 2,
+    # The log stops silently once this many MB are written, so raise it when a
+    # test needs to cover a long stretch of gameplay.
+    [int]$LogMaxMB  = 8,
     [int]$Filtering = 0,
     [string]$Mode2D = "linear",
     [string]$Mode3D = "aniso",
@@ -44,6 +48,9 @@ param(
     [int]$UseEmbeddedTextures = 1,
     [int]$Sprites = 0,
     [int]$SpritesDebug = 0,
+    [int]$HudLogLayout = 0,
+    [int]$HudLogFrom = 0,
+    [string]$HudRules = "",
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
     [double]$Strength = 1.0,
@@ -144,8 +151,9 @@ if ($ModsDir) {
     Write-Host "Mods copied to: $modsDest"
 }
 
-# Optional: copy a folder tree to <Dest> root (e.g. a loose idx/recette.idx,
-# which the .idx parser reads loose-file-first ahead of the archive).
+# Optional: copy a folder tree to <Dest> root (e.g. idx/recette.idx).  The .idx
+# parser is archive-only, so the DLL applies a loose idx in memory; a manifest
+# with an `animations` table takes precedence and needs no loose file.
 if ($SeedFiles) {
     if (-not (Test-Path $SeedFiles)) { throw "Seed dir not found: $SeedFiles" }
     Get-ChildItem -LiteralPath $SeedFiles -Recurse -File | ForEach-Object {
@@ -183,7 +191,7 @@ $ini = @"
 [General]
 LogLevel=$LogLevel
 LogFile=recemoddar2.log
-MaxLogMB=8
+MaxLogMB=$LogMaxMB
 
 [Proxy]
 EnableDeviceHooks=1
@@ -196,10 +204,18 @@ Aspect=$Aspect
 VSync=1
 FPSCap=0
 BarsColor=000000
-CaptureFrame=$CaptureFrame
+CaptureFrame=$(if ($CaptureFrames) { ($CaptureFrames -replace '\s','') } else { $CaptureFrame })
 CaptureFile=recemoddar2_capture.bmp
+CaptureTrigger=$(if ($Record) { 'capture.now' } else { '' })
 TestRecreateAt=$TestRecreateAt
 TestResetAt=$TestResetAt
+
+[Widescreen]
+LogLayout=$HudLogLayout
+LogFrom=$HudLogFrom
+
+[HUD]
+$HudRules
 
 [Filtering]
 Enable=$Filtering
@@ -244,6 +260,17 @@ $log = Join-Path $Dest "recemoddar2.log"
 if (Test-Path $log) { Remove-Item -LiteralPath $log -Force }
 $capture = Join-Path $Dest "recemoddar2_capture.bmp"
 if (Test-Path $capture) { Remove-Item -LiteralPath $capture -Force }
+
+# Multi-frame capture: CaptureFrames="900,2400,3600" writes
+# recemoddar2_capture_900.bmp, ... and the run ends when the last one exists.
+$captureList = @()
+if ($CaptureFrames) {
+    $captureList = @($CaptureFrames -split ',' | ForEach-Object { [int]$_.Trim() } |
+                     Where-Object { $_ -gt 0 })
+    if ($captureList.Count -gt 0) { $CaptureFrame = $captureList[0] }
+}
+Get-ChildItem -LiteralPath $Dest -Filter "recemoddar2_capture_*.bmp" -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
 # DirectInput reads the raw keyboard state, so window messages are not enough.
 # keybd_event injects into the same stream DirectInput samples.
@@ -318,7 +345,12 @@ function Set-HeldKeys([string]$text) {
     }
 }
 
-Write-Host "Launching recettear.exe; waiting up to $Seconds s for frames..."
+if ($Record) {
+    Write-Host "Recording input to $Record."
+    Write-Host "The game stays open until you close its window (up to $Seconds s)."
+} else {
+    Write-Host "Launching recettear.exe; waiting up to $Seconds s for frames..."
+}
 $proc = Start-Process -FilePath (Join-Path $Dest "recettear.exe") `
     -WorkingDirectory $Dest -PassThru
 
@@ -328,6 +360,13 @@ $lastKey = $start
 $activated = $false
 $keyCount = 0
 $sawFrames = $false
+$lastFocusCheck = Get-Date
+$recordSeen = $false
+# Marker key for hot capture: F10 (DIK 0x44) is not bound in game, so pressing
+# it during a recording writes the current frame instead of doing anything.
+$trigger = Join-Path $Dest "capture.now"
+Remove-Item -LiteralPath $trigger -ErrorAction SilentlyContinue
+$recordLines = 0
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 250
     if ($proc.HasExited) { break }
@@ -340,6 +379,40 @@ while ((Get-Date) -lt $deadline) {
             Write-Host ("Focus game window: hwnd={0} ok={1} fg={2}" -f
                 $proc.MainWindowHandle, $ok, ([Rec2.Input]::GetForegroundWindow() -eq $proc.MainWindowHandle))
             $activated = $true
+        }
+        if ($Record -and $activated -and
+            ((Get-Date) - $lastFocusCheck).TotalSeconds -ge 5) {
+            # A recording is only useful if the game window actually has focus:
+            # DirectInput reports the raw keyboard state only to the foreground
+            # window, so a stray click on the terminal silently records nothing.
+            $lastFocusCheck = Get-Date
+            $fg = [Rec2.Input]::GetForegroundWindow()
+            if ($fg -ne $proc.MainWindowHandle) {
+                $ok = Force-Foreground $proc.MainWindowHandle
+                Write-Host ("Re-focus game window (foreground was {0}) ok={1}" -f $fg, $ok)
+            }
+            if (-not $recordSeen -and (Test-Path $Record)) {
+                $edges = @(Get-Content -LiteralPath $Record -ErrorAction SilentlyContinue).Count
+                if ($edges -gt 1) {
+                    $recordSeen = $true
+                    Write-Host "Input is reaching the game ($edges edges recorded)."
+                } elseif (((Get-Date) - $start).TotalSeconds -ge 90) {
+                    Write-Host "WARNING: no keyboard input recorded yet - click the game window."
+                }
+            }
+        }
+        if ($Record -and (Test-Path $Record)) {
+            $lines = @(Get-Content -LiteralPath $Record -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt $recordLines) {
+                for ($i = $recordLines; $i -lt $lines.Count; $i++) {
+                    $p = "$($lines[$i])".Trim() -split '\s+'
+                    if ($p.Count -ge 3 -and $p[1] -eq '44' -and $p[2] -eq '1') {
+                        New-Item -ItemType File -Path $trigger -Force | Out-Null
+                        Write-Host "Marker: capturing the current frame."
+                    }
+                }
+                $recordLines = $lines.Count
+            }
         }
         if ($AutoConfirm -and $activated -and ((Get-Date) - $lastKey).TotalSeconds -ge 1.0 -and
             ($ConfirmCount -le 0 -or $keyCount -lt $ConfirmCount)) {
@@ -375,8 +448,15 @@ while ((Get-Date) -lt $deadline) {
         }
     }
 
-    if ($CaptureFrame -gt 0) {
+    if ($captureList.Count -gt 0) {
+        $last = Join-Path $Dest ("recemoddar2_capture_{0}.bmp" -f $captureList[-1])
+        if (Test-Path $last) { $sawFrames = $true; break }
+    } elseif ($CaptureFrame -gt 0) {
         if (Test-Path $capture) { $sawFrames = $true; break }
+    } elseif ($Record -and -not ($KeyScript -or $Replay)) {
+        # Human recording session: keep the game alive until the window closes,
+        # so the whole play-through can be captured into one replay file.
+        if (Test-Path $log) { $sawFrames = $true }
     } elseif ($KeyScript -or $Replay) {
         # The script/replay decides when the run is done; keep polling state.
         if (Test-Path $log) { $sawFrames = $true }
@@ -411,7 +491,13 @@ if (Test-Path $log) {
 }
 
 $capture = Join-Path $Dest "recemoddar2_capture.bmp"
-if (Test-Path $capture) {
+if ($captureList.Count -gt 0) {
+    foreach ($f in $captureList) {
+        $ci = Get-Item -LiteralPath (Join-Path $Dest ("recemoddar2_capture_{0}.bmp" -f $f)) `
+              -ErrorAction SilentlyContinue
+        if ($ci) { Write-Host "Capture: $($ci.FullName) ($($ci.Length) bytes)" }
+    }
+} elseif (Test-Path $capture) {
     $ci = Get-Item -LiteralPath $capture
     Write-Host ""
     Write-Host "Capture: $($ci.FullName) ($($ci.Length) bytes)"

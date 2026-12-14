@@ -288,6 +288,7 @@ void Dispatch(int slot, DWORD* frame) {
         return;
 
     case 72:
+        present::OnDrawPrimitiveUP(frame);
         present::BeforeDraw(slot);
         ++g_stats.draws;
         ++g_stats.drawsUp;

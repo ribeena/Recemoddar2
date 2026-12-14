@@ -14,6 +14,24 @@ static std::wstring ToLower(std::wstring s) {
     return s;
 }
 
+static std::wstring Trim(const std::wstring& s) {
+    size_t begin = 0;
+    size_t end = s.size();
+    while (begin < end && std::iswspace(s[begin])) ++begin;
+    while (end > begin && std::iswspace(s[end - 1])) --end;
+    return s.substr(begin, end - begin);
+}
+
+static std::string Narrow(const std::wstring& s) {
+    if (s.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, nullptr, 0,
+                                      nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string out(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
 void LoadConfig(HMODULE self) {
     (void)self;
 
@@ -70,6 +88,22 @@ void LoadConfig(HMODULE self) {
     d.vsync  = readInt(L"Display", L"VSync", 1) != 0;
     d.fpsCap = readInt(L"Display", L"FPSCap", 0);
     d.captureFrame = readInt(L"Display", L"CaptureFrame", 0);
+    {
+        // CaptureFrame accepts a comma-separated list, so one replay run can
+        // grab several screens (menu slides, event bars, dungeon) at once.
+        std::wstring list = readString(L"Display", L"CaptureFrame", L"");
+        d.captureFrames.clear();
+        size_t pos = 0;
+        while (pos <= list.size()) {
+            const size_t comma = list.find(L',', pos);
+            const size_t end = (comma == std::wstring::npos) ? list.size() : comma;
+            const int frame = _wtoi(list.substr(pos, end - pos).c_str());
+            if (frame > 0) d.captureFrames.push_back(frame);
+            if (comma == std::wstring::npos) break;
+            pos = comma + 1;
+        }
+        if (!d.captureFrames.empty()) d.captureFrame = d.captureFrames.front();
+    }
     d.menuBar = ToLower(readString(L"Display", L"MenuBar", L"alt"));
     d.testRecreateAt = readInt(L"Display", L"TestRecreateAt", 0);
     d.testResetAt = readInt(L"Display", L"TestResetAt", 0);
@@ -85,6 +119,14 @@ void LoadConfig(HMODULE self) {
         capture = g_exeDir + L"\\" + capture;
     }
     d.captureFile = capture;
+
+    std::wstring trigger = readString(L"Display", L"CaptureTrigger", L"");
+    if (!trigger.empty() && trigger.find(L":") == std::wstring::npos &&
+        trigger.find(L"\\\\") == std::wstring::npos &&
+        trigger.find(L'/') == std::wstring::npos) {
+        trigger = g_exeDir + L"\\" + trigger;
+    }
+    d.captureTrigger = trigger;
 
     // [Filtering]
     FilteringConfig& f = g_cfg.filtering;
@@ -127,6 +169,86 @@ void LoadConfig(HMODULE self) {
     SpritesConfig& s = g_cfg.sprites;
     s.enable = readInt(L"Sprites", L"Enable", 0) != 0;
     s.debug = readInt(L"Sprites", L"Debug", 0) != 0;
+
+    // [Widescreen] + [HUD]. The HUD section is free-form: every key is either
+    // an asset-path substring or a `@x0,y0,x1,y1` design-space rect, and every
+    // value an anchor (left/right/centre or a design-unit offset). File order
+    // is preserved, first match wins.
+    HudConfig& hud = g_cfg.hud;
+    hud.logLayout = readInt(L"Widescreen", L"LogLayout", 0);
+    hud.logFrom = readInt(L"Widescreen", L"LogFrom", 0);
+
+    std::vector<wchar_t> section(32768, L'\0');
+    const DWORD sectionLen = GetPrivateProfileSectionW(
+        L"HUD", section.data(), static_cast<DWORD>(section.size()), iniPath);
+    for (const wchar_t* entry = section.data();
+         sectionLen > 0 && entry && *entry; entry += std::wcslen(entry) + 1) {
+        const wchar_t* equals = std::wcschr(entry, L'=');
+        if (!equals) continue;
+        std::wstring key = Trim(std::wstring(entry,
+                                             static_cast<size_t>(equals - entry)));
+        std::wstring value = ToLower(Trim(std::wstring(equals + 1)));
+        if (key.empty() || value.empty()) continue;
+
+        HudRule rule;
+        if (!key.empty() && key[0] == L'@') {
+            const wchar_t* p = key.c_str() + 1;
+            float values[4] = {};
+            bool ok = true;
+            for (int i = 0; i < 4; ++i) {
+                wchar_t* end = nullptr;
+                values[i] = std::wcstof(p, &end);
+                if (!end || end == p) { ok = false; break; }
+                if (i < 3 && *end != L',') { ok = false; break; }
+                p = end + (i < 3 ? 1 : 0);
+            }
+            if (!ok) continue;
+            rule.byRect = true;
+            rule.x0 = values[0];
+            rule.y0 = values[1];
+            rule.x1 = values[2];
+            rule.y1 = values[3];
+            // Optional width floor: `@0,0,640,40 w600 = fill` only matches
+            // batches at least 600 design units wide (the letterbox bar, not a
+            // small sprite sitting in the same strip). Not `>=`, because the
+            // ini syntax splits key=value at the first '='.
+            const wchar_t* width = std::wcsstr(p, L" w");
+            if (width) {
+                wchar_t* end = nullptr;
+                const float minW = std::wcstof(width + 2, &end);
+                if (end && end != width + 2 && minW > 0.0f) rule.minW = minW;
+            }
+        } else {
+            std::wstring match = ToLower(key);
+            for (wchar_t& c : match) {
+                if (c == L'\\') c = L'/';
+            }
+            // Optional width floor on a path key: `bmp/foo.tga w600 = wide`.
+            const size_t widthAt = match.find(L" w");
+            if (widthAt != std::wstring::npos) {
+                wchar_t* end = nullptr;
+                const float minW =
+                    std::wcstof(match.c_str() + widthAt + 2, &end);
+                if (end && end != match.c_str() + widthAt + 2 && minW > 0.0f) {
+                    rule.minW = minW;
+                    match.erase(widthAt);
+                }
+            }
+            rule.match = Narrow(match);
+        }
+
+        if (value == L"left" || value == L"right" || value == L"centre" ||
+            value == L"center" || value == L"fill" || value == L"bars") {
+            rule.anchor = (value == L"center") ? L"centre" : value;
+        } else {
+            wchar_t* end = nullptr;
+            const float offset = std::wcstof(value.c_str(), &end);
+            if (!end || end == value.c_str()) continue;
+            rule.anchor = L"offset";
+            rule.offset = offset;
+        }
+        hud.rules.push_back(rule);
+    }
 }
 
 const Config& Cfg() { return g_cfg; }

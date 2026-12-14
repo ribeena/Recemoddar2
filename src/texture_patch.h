@@ -29,6 +29,10 @@ void BeforeSetTexture(DWORD* frame);
 enum class FilterClass { Other, Character, Item, Mesh };
 FilterClass BoundFilterClass();
 
+// Final texture object bound to stage 0 (after override/atlas shims). Used by
+// the wide-mode 2D batcher to identify the asset behind a vertex batch.
+void* BoundTexture();
+
 // Asset path LoadImage used for this texture object, or "" if unknown. Lets the
 // model debug log show which retail image a DrawSubset is drawing with.
 std::string TexturePath(void* texture);

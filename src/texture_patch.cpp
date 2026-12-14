@@ -51,10 +51,19 @@ namespace {
 constexpr uintptr_t kImageBase       = 0x400000;
 constexpr uintptr_t kLoadImageVa     = 0x47193C;  // LoadImage
 constexpr uintptr_t kLoadImageResume = 0x471945;  // after the 9-byte prologue
+constexpr uintptr_t kLoadxFileImagesVa     = 0x471B24;  // LoadxFileImages
+constexpr uintptr_t kLoadxFileImagesResume = 0x471B2D;  // after the 9-byte prologue
 constexpr uintptr_t kReleaseGroupVa  = 0x471905;  // Texture_ReleaseGroup
 constexpr uintptr_t kReleaseResume   = 0x47190B;  // after 'push esi; mov esi,..'
 constexpr uintptr_t kSlotTableVa     = 0x73A97E8; // 200 texture slots
 constexpr uintptr_t kSlotTableEndVa  = 0x73A9B08;
+// The .x model loader keeps its textures in a separate registry: LoadxFileImages
+// writes a bare IDirect3DTexture8* into `kXTextureTableVa + index * 4`, so those
+// textures never appear in the image slots above.  Index 0..count-1 are live;
+// the paths for the same indices sit at 0x73BE908 with stride 0x100.
+constexpr uintptr_t kXTextureTableVa  = 0x73BE5E8;
+constexpr uintptr_t kXTextureCountVa  = 0x73CB108;
+constexpr uint32_t  kXTextureMaxCount = 200;
 constexpr uintptr_t kDeviceGlobalVa  = 0x73DFCBC; // IDirect3DDevice8*
 
 uintptr_t Va(uintptr_t va) { return patch::Base() + (va - kImageBase); }
@@ -93,15 +102,20 @@ struct Decoded {
 // State.
 // ---------------------------------------------------------------------------
 
-using LoadImageFn    = void (__cdecl*)(int, void*, char*, int, int);
-using ReleaseGroupFn = void (__cdecl*)(int);
+using LoadImageFn       = void (__cdecl*)(int, void*, char*, int, int);
+// LoadxFileImages(0x471B24) takes the texture out-slot first, then the path.
+using LoadxFileImagesFn = void (__cdecl*)(void* outTexture, char* filename);
+using ReleaseGroupFn    = void (__cdecl*)(int);
 
-LoadImageFn    g_loadImage = nullptr;
-ReleaseGroupFn g_releaseGroup = nullptr;
+LoadImageFn       g_loadImage = nullptr;
+LoadxFileImagesFn g_loadXFileImages = nullptr;
+ReleaseGroupFn    g_releaseGroup = nullptr;
 
 void* g_loadImageTarget = nullptr;   // data slot read by the FF 25 patch
+void* g_loadXFileTarget = nullptr;
 void* g_releaseTarget = nullptr;
 void* g_loadResume = nullptr;
+void* g_loadXFileResume = nullptr;
 void* g_releaseResume = nullptr;
 
 struct Override {
@@ -110,6 +124,7 @@ struct Override {
     int height = 0;
     uint64_t born = 0;               // present index at creation
     std::wstring file;
+    bool logged = false;             // first bind has been reported
 };
 
 struct GameImage {
@@ -124,6 +139,7 @@ std::unordered_map<void*, FilterClass> g_class;  // texture pointer -> filter cl
 std::unordered_map<void*, std::string> g_paths;  // texture pointer -> LoadImage path
 std::unordered_map<std::string, std::wstring> g_lookup;  // game path -> file ("" none)
 FilterClass g_boundClass = FilterClass::Other;  // class of stage-0 bound texture
+void* g_boundTexture = nullptr;  // final stage-0 texture (after shims/overrides)
 CRITICAL_SECTION g_cs;
 bool g_csInit = false;
 bool g_installed = false;
@@ -555,11 +571,14 @@ bool FindOverride(const char* gamePath, std::wstring& found) {
         ext = base.substr(dot);
     }
 
+    // Prefer the richest container first and the retail .bmp last: mods that
+    // keep a .bmp next to newer .png/.dds art are usually holding an extracted
+    // retail copy, and picking it hides the real replacement.
     std::vector<std::wstring> exts;
-    if (!ext.empty()) exts.push_back(ext);
     for (const wchar_t* e : {L".dds", L".png", L".tga", L".bmp"}) {
         if (Lower(e) != Lower(ext)) exts.push_back(e);
     }
+    if (!ext.empty()) exts.push_back(ext);
 
     auto tryPath = [&](const std::wstring& p) -> bool {
         if (FileExists(p)) { found = p; return true; }
@@ -599,6 +618,49 @@ void* GameDevice() {
     return *reinterpret_cast<void**>(Va(kDeviceGlobalVa));
 }
 
+// Retail textures are created with a full mip chain: the engine's own image
+// loader asks for log2(max(w,h)) + 1 levels (9 for a 256x256 dungeon tile).
+// A replacement with level 0 only is sampled at full resolution however far
+// away the surface is, which shimmers and thrashes the texture cache on the
+// 1024x1024 and larger mod art.  Build the same chain; a box filter preserves
+// mean brightness, so this changes sampling, not colour.
+int MipCount(int width, int height) {
+    int levels = 1;
+    int m = width > height ? width : height;
+    while (m > 1) {
+        m >>= 1;
+        ++levels;
+    }
+    return levels;
+}
+
+std::vector<uint8_t> DownsampleHalf(const std::vector<uint8_t>& src, int width,
+                                    int height, int* outWidth, int* outHeight) {
+    const int w = width > 1 ? width / 2 : 1;
+    const int h = height > 1 ? height / 2 : 1;
+    std::vector<uint8_t> dst(static_cast<size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y) {
+        const int y0 = (y * 2 < height) ? y * 2 : height - 1;
+        const int y1 = (y * 2 + 1 < height) ? y * 2 + 1 : height - 1;
+        for (int x = 0; x < w; ++x) {
+            const int x0 = (x * 2 < width) ? x * 2 : width - 1;
+            const int x1 = (x * 2 + 1 < width) ? x * 2 + 1 : width - 1;
+            const uint8_t* p00 = &src[(static_cast<size_t>(y0) * width + x0) * 4];
+            const uint8_t* p01 = &src[(static_cast<size_t>(y0) * width + x1) * 4];
+            const uint8_t* p10 = &src[(static_cast<size_t>(y1) * width + x0) * 4];
+            const uint8_t* p11 = &src[(static_cast<size_t>(y1) * width + x1) * 4];
+            uint8_t* d = &dst[(static_cast<size_t>(y) * w + x) * 4];
+            for (int c = 0; c < 4; ++c) {
+                d[c] = static_cast<uint8_t>(
+                    (p00[c] + p01[c] + p10[c] + p11[c] + 2) / 4);
+            }
+        }
+    }
+    *outWidth = w;
+    *outHeight = h;
+    return dst;
+}
+
 void* CreateTextureFromDecoded(void* device, const Decoded& d) {
     if (!device || d.width <= 0 || d.height <= 0) return nullptr;
 
@@ -612,13 +674,19 @@ void* CreateTextureFromDecoded(void* device, const Decoded& d) {
     auto create = reinterpret_cast<CreateTextureFn>(RealDeviceSlot(20));
     if (!create) return nullptr;
 
+    // Compressed art carries its own blocks for level 0 only, and encoding a
+    // DXT chain here would need a compressor, so those stay single-level.
+    const int levels = d.compressed ? 1 : MipCount(d.width, d.height);
+
     void* texture = nullptr;
     const HRESULT hr = create(device, static_cast<UINT>(d.width),
-                              static_cast<UINT>(d.height), 1, 0, d.format,
+                              static_cast<UINT>(d.height),
+                              static_cast<UINT>(levels), 0, d.format,
                               d3d8::kPoolManaged, &texture);
     if (FAILED(hr) || !texture) {
-        LogAt(0, "textures: CreateTexture(%dx%d fmt=0x%08X) failed 0x%08lX",
-              d.width, d.height, d.format, static_cast<unsigned long>(hr));
+        LogAt(0, "textures: CreateTexture(%dx%d fmt=0x%08X levels=%d) failed 0x%08lX",
+              d.width, d.height, d.format, levels,
+              static_cast<unsigned long>(hr));
         return nullptr;
     }
 
@@ -630,38 +698,59 @@ void* CreateTextureFromDecoded(void* device, const Decoded& d) {
     auto lock = reinterpret_cast<LockRectFn>(vt[kTexSlotLockRect]);
     auto unlock = reinterpret_cast<UnlockRectFn>(vt[kTexSlotUnlockRect]);
 
-    LockedRect8 lr = {};
-    if (FAILED(lock(texture, 0, &lr, nullptr, 0))) {
-        LogAt(0, "textures: LockRect failed for %dx%d", d.width, d.height);
-        ReleaseTexture(texture);
-        return nullptr;
-    }
+    // Upload an RGBA8 level, swizzling to the BGRA the format expects.
+    const auto upload = [&](UINT index, const uint8_t* src, int w, int h) {
+        LockedRect8 lr = {};
+        if (FAILED(lock(texture, index, &lr, nullptr, 0))) return false;
+        for (int y = 0; y < h; ++y) {
+            uint8_t* dst = static_cast<uint8_t*>(lr.pBits) +
+                           static_cast<size_t>(y) * lr.Pitch;
+            const uint8_t* row = src + static_cast<size_t>(y) * w * 4;
+            for (int x = 0; x < w; ++x) {
+                dst[x * 4 + 0] = row[x * 4 + 2];  // B
+                dst[x * 4 + 1] = row[x * 4 + 1];  // G
+                dst[x * 4 + 2] = row[x * 4 + 0];  // R
+                dst[x * 4 + 3] = row[x * 4 + 3];  // A
+            }
+        }
+        unlock(texture, index);
+        return true;
+    };
 
-    auto* dstBase = static_cast<uint8_t*>(lr.pBits);
     if (d.compressed) {
+        LockedRect8 lr = {};
+        if (FAILED(lock(texture, 0, &lr, nullptr, 0))) {
+            LogAt(0, "textures: LockRect failed for %dx%d", d.width, d.height);
+            ReleaseTexture(texture);
+            return nullptr;
+        }
         const int blocks_x = (d.width + 3) / 4;
         const int blocks_y = (d.height + 3) / 4;
         const size_t row_bytes = static_cast<size_t>(blocks_x) * d.blockBytes;
         for (int y = 0; y < blocks_y; ++y) {
-            std::memcpy(dstBase + static_cast<size_t>(y) * lr.Pitch,
+            std::memcpy(static_cast<uint8_t*>(lr.pBits) +
+                            static_cast<size_t>(y) * lr.Pitch,
                         d.pixels.data() + static_cast<size_t>(y) * row_bytes,
                         row_bytes);
         }
+        unlock(texture, 0);
     } else {
-        for (int y = 0; y < d.height; ++y) {
-            uint8_t* dst = dstBase + static_cast<size_t>(y) * lr.Pitch;
-            const uint8_t* src = d.pixels.data() +
-                                 static_cast<size_t>(y) * d.width * 4;
-            for (int x = 0; x < d.width; ++x) {
-                dst[x * 4 + 0] = src[x * 4 + 2];  // B
-                dst[x * 4 + 1] = src[x * 4 + 1];  // G
-                dst[x * 4 + 2] = src[x * 4 + 0];  // R
-                dst[x * 4 + 3] = src[x * 4 + 3];  // A
+        std::vector<uint8_t> level = d.pixels;
+        int w = d.width;
+        int h = d.height;
+        for (UINT mip = 0; mip < static_cast<UINT>(levels); ++mip) {
+            if (!upload(mip, level.data(), w, h)) {
+                LogAt(0, "textures: LockRect failed for %dx%d level %u",
+                      d.width, d.height, mip);
+                ReleaseTexture(texture);
+                return nullptr;
+            }
+            if (mip + 1 < static_cast<UINT>(levels)) {
+                level = DownsampleHalf(level, w, h, &w, &h);
             }
         }
     }
 
-    unlock(texture, 0);
     return texture;
 }
 
@@ -685,18 +774,10 @@ void DropOverride(void* originalTexture) {
     LeaveCriticalSection(&g_cs);
 }
 
-void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
-                            int height) {
-    void* previous = image ? *reinterpret_cast<void**>(image) : nullptr;
-
-    LogAt(2, "textures: LoadImage %s (%dx%d, group %d)",
-          path ? path : "?", width, height, group);
-
-    if (g_loadImage) g_loadImage(group, image, path, width, height);
-
-    ++g_stats.loaded;
-    if (!image) return;
-    void* original = *reinterpret_cast<void**>(image);
+// Shared by the two loaders below: remember the retail path of `original` and,
+// when the mods folder has a replacement, bind that instead.
+void ApplyOverride(const char* path, void* previous, void* original,
+                   int retailW, int retailH, bool greenKey) {
     if (!original) return;
 
     const FilterClass cls = ClassifyPath(path);
@@ -712,6 +793,27 @@ void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
     LeaveCriticalSection(&g_cs);
 
     if (!path || !*path) return;
+
+    // Character sheets are tile-atlas art: the game indexes them with fixed
+    // retail rectangles, so swapping in a whole different sheet just scrambles
+    // every frame.  Phase 5 rebuilds those sheets from the sprite manifests;
+    // never take a raw image override for one.
+    {
+        char low[256];
+        int n = 0;
+        for (; path[n] && n < 255; ++n) {
+            char c = path[n];
+            if (c == '\\') c = '/';
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            low[n] = c;
+        }
+        low[n] = 0;
+        if (std::strstr(low, "bmp/chr/")) {
+            LogAt(2, "textures: %s is a character sheet; using the sprite atlas",
+                  path);
+            return;
+        }
+    }
 
     std::wstring file;
     if (!FindOverride(path, file)) {
@@ -738,10 +840,10 @@ void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
         return;
     }
 
-    // Retail asks D3DX for a green color key on .bmp assets. Replacement art
-    // that still uses the green screen must get the same treatment, otherwise
-    // it renders as a solid green panel.
-    if (PathUsesGreenKey(path)) {
+    // Retail asks D3DX for a green color key on .bmp assets, and the .x loader
+    // always does. Replacement art that still uses the green screen must get
+    // the same treatment, otherwise it renders as a solid green panel.
+    if (greenKey || PathUsesGreenKey(path)) {
         if (decoded.compressed) {
             LogAt(1, "textures: %s uses a green key but %ls is compressed; "
                      "green pixels will stay opaque (use a PNG with alpha)",
@@ -765,8 +867,52 @@ void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
     LeaveCriticalSection(&g_cs);
 
     ++g_stats.replaced;
-    LogAt(1, "textures: %s -> %ls (%dx%d, retail %dx%d)", path, file.c_str(),
-          decoded.width, decoded.height, width, height);
+    const int mips = decoded.compressed ? 1 : MipCount(decoded.width, decoded.height);
+    LogAt(1, "textures: %s -> %ls (%dx%d, %d mip(s), retail %dx%d) ours=%p", path,
+          file.c_str(), decoded.width, decoded.height, mips, retailW, retailH,
+          ours);
+}
+
+// LoadxFileImages (0x471B24): every texture referenced by a retail .x mesh.
+// The shop preloads its xfile art through LoadImage, but dungeons load it here,
+// from inside the mesh, with the path kept only in a local buffer.  There is no
+// registry to hook, so we take the path straight from the argument and the
+// finished texture from the caller's out-parameter: both are known the moment
+// the original returns.
+void __cdecl Hook_LoadxFileImages(void* outTexture, char* filename) {
+    const std::string path =
+        (filename && *filename) ? std::string(filename) : std::string();
+    void* previous =
+        outTexture ? *reinterpret_cast<void**>(outTexture) : nullptr;
+
+    if (g_loadXFileImages) g_loadXFileImages(outTexture, filename);
+
+    if (!outTexture || path.empty()) return;
+    void* original = *reinterpret_cast<void**>(outTexture);
+    if (!original) return;
+
+    ++g_stats.loaded;
+    LogAt(2, "textures: LoadxFileImages %s -> %p", path.c_str(), original);
+
+    // The loader is handed a .t name, rewrites the caller's buffer to .bmp for
+    // the archive lookup, and always colour-keys green.
+    ApplyOverride(path.c_str(), previous, original, 0, 0, true);
+}
+
+void __cdecl Hook_LoadImage(int group, void* image, char* path, int width,
+                            int height) {
+    void* previous = image ? *reinterpret_cast<void**>(image) : nullptr;
+
+    LogAt(2, "textures: LoadImage %s (%dx%d, group %d)",
+          path ? path : "?", width, height, group);
+
+    if (g_loadImage) g_loadImage(group, image, path, width, height);
+
+    ++g_stats.loaded;
+    if (!image) return;
+    void* original = *reinterpret_cast<void**>(image);
+
+    ApplyOverride(path, previous, original, width, height, false);
 }
 
 void __cdecl Hook_ReleaseGroup(int group) {
@@ -908,33 +1054,44 @@ bool Install() {
     g_csInit = true;
 
     g_loadImageTarget = reinterpret_cast<void*>(&Hook_LoadImage);
+    g_loadXFileTarget = reinterpret_cast<void*>(&Hook_LoadxFileImages);
     g_releaseTarget = reinterpret_cast<void*>(&Hook_ReleaseGroup);
     g_loadResume = reinterpret_cast<void*>(Va(kLoadImageResume));
+    g_loadXFileResume = reinterpret_cast<void*>(Va(kLoadxFileImagesResume));
     g_releaseResume = reinterpret_cast<void*>(Va(kReleaseResume));
 
     static const uint8_t kLoadHead[9] =
         {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x04, 0x02, 0x00, 0x00};
+    static const uint8_t kLoadXFileHead[9] =
+        {0x55, 0x8B, 0xEC, 0x81, 0xEC, 0x0C, 0x01, 0x00, 0x00};
     static const uint8_t kReleasePrefix[2] = {0x56, 0xBE};  // push esi; mov esi,..
 
     const bool loadOk = InstallInline(
         Va(kLoadImageVa), kLoadHead, sizeof(kLoadHead), sizeof(kLoadHead),
         &g_loadImageTarget, &g_loadResume, reinterpret_cast<void**>(&g_loadImage));
 
+    const bool loadXFileOk = InstallInline(
+        Va(kLoadxFileImagesVa), kLoadXFileHead, sizeof(kLoadXFileHead),
+        sizeof(kLoadXFileHead),
+        &g_loadXFileTarget, &g_loadXFileResume,
+        reinterpret_cast<void**>(&g_loadXFileImages));
+
     const bool releaseOk = InstallInline(
         Va(kReleaseGroupVa), kReleasePrefix, sizeof(kReleasePrefix), 6,
         &g_releaseTarget, &g_releaseResume,
         reinterpret_cast<void**>(&g_releaseGroup));
 
-    g_installed = loadOk && releaseOk;
+    g_installed = loadOk && loadXFileOk && releaseOk;
     if (g_installed) {
-        LogAt(1, "textures: LoadImage 0x%08X + ReleaseGroup 0x%08X hooked "
-                 "(overrides from %ls\\%ls)",
+        LogAt(1, "textures: LoadImage 0x%08X + LoadxFileImages 0x%08X + "
+                 "ReleaseGroup 0x%08X hooked (overrides from %ls\\%ls)",
               static_cast<unsigned>(kLoadImageVa),
+              static_cast<unsigned>(kLoadxFileImagesVa),
               static_cast<unsigned>(kReleaseGroupVa),
               ExeDir().c_str(), Cfg().textures.overrideDir.c_str());
     } else {
-        LogAt(0, "textures: hook install failed (load=%d release=%d)",
-              loadOk ? 1 : 0, releaseOk ? 1 : 0);
+        LogAt(0, "textures: hook install failed (load=%d xfile=%d release=%d)",
+              loadOk ? 1 : 0, loadXFileOk ? 1 : 0, releaseOk ? 1 : 0);
     }
     return g_installed;
 }
@@ -956,12 +1113,18 @@ void BeforeSetTexture(DWORD* frame) {
     }
 
     void* texture = reinterpret_cast<void*>(frame[3]);
+    if (!texture) { g_boundClass = FilterClass::Other; return; }
     FilterClass cls = FilterClass::Other;
 
-    if (texture) {
+    {
         EnterCriticalSection(&g_cs);
         auto it = g_map.find(texture);
         if (it != g_map.end() && it->second.texture) {
+            if (!it->second.logged) {
+                it->second.logged = true;
+                LogAt(1, "textures: bind %p -> %p (%ls)", texture,
+                      it->second.texture, it->second.file.c_str());
+            }
             texture = it->second.texture;
             frame[3] = reinterpret_cast<DWORD>(texture);
         }
@@ -991,10 +1154,15 @@ void BeforeSetTexture(DWORD* frame) {
         }
     }
 
-    if (frame[2] == 0) g_boundClass = cls;
+    if (frame[2] == 0) {
+        g_boundClass = cls;
+        g_boundTexture = texture;
+    }
 }
 
 FilterClass BoundFilterClass() { return g_boundClass; }
+
+void* BoundTexture() { return g_boundTexture; }
 
 namespace {
 
@@ -1007,6 +1175,20 @@ bool LiveInSlotTable(void* texture) {
     for (; slot < end; ++slot) {
         auto* image = reinterpret_cast<GameImage*>(*slot);
         if (image && image->texture == texture) return true;
+    }
+    return false;
+}
+
+// True when the .x model loader still lists this texture in its own registry.
+// Dungeon props live here and never enter the image slots above, so scanning
+// only the image slots made the sweep below treat every dungeon override as
+// dead and drop it about ten seconds after the scene loaded.
+bool LiveInXTextureTable(void* texture) {
+    auto** base = reinterpret_cast<void**>(Va(kXTextureTableVa));
+    uint32_t count = *reinterpret_cast<uint32_t*>(Va(kXTextureCountVa));
+    if (count > kXTextureMaxCount) count = kXTextureMaxCount;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (base[i] == texture) return true;
     }
     return false;
 }
@@ -1024,7 +1206,8 @@ bool LiveOverrideTexture(void* texture) {
 } // namespace
 
 bool IsLiveTexture(void* texture) {
-    return texture && (LiveInSlotTable(texture) || LiveOverrideTexture(texture));
+    return texture && (LiveInSlotTable(texture) || LiveInXTextureTable(texture)
+                       || LiveOverrideTexture(texture));
 }
 
 void OnPresent() {
@@ -1037,9 +1220,16 @@ void OnPresent() {
     // still being registered cannot be swept out from under the loader.
     EnterCriticalSection(&g_cs);
     for (auto it = g_map.begin(); it != g_map.end();) {
-        if (g_present > it->second.born + 600 && !LiveInSlotTable(it->first)) {
+        const bool live = LiveInSlotTable(it->first)
+                          || LiveInXTextureTable(it->first);
+        if (g_present > it->second.born + 600 && !live) {
+            const auto path = g_paths.find(it->first);
+            LogAt(1, "textures: dropped override for %s (%p, retail texture gone)",
+                  path != g_paths.end() ? path->second.c_str() : "?", it->first);
             g_class.erase(it->second.texture);
             g_class.erase(it->first);
+            g_paths.erase(it->second.texture);
+            g_paths.erase(it->first);
             ReleaseTexture(it->second.texture);
             it = g_map.erase(it);
             ++g_stats.swept;
