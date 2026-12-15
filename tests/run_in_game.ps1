@@ -418,6 +418,7 @@ $trigger = Join-Path $Dest "capture.now"
 Remove-Item -LiteralPath $trigger -ErrorAction SilentlyContinue
 $recordLines = 0
 $escAt = $null
+$escLeftAt = $null
 $escCaptureDone = $false
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 250
@@ -528,7 +529,10 @@ while ((Get-Date) -lt $deadline) {
         }
     }
 
-    if ($PauseWhenMode -ge 0 -and $null -eq $escAt) {
+    # ESC is posted repeatedly (once a second) while the trigger mode is up:
+    # the first press can land while the screen is still fading in and is
+    # simply dropped, and the mode only changes once the menu has opened.
+    if ($PauseWhenMode -ge 0 -and -not $escCaptureDone) {
         $curMode = -1
         if (Test-Path $log) {
             $tail = Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue
@@ -539,21 +543,27 @@ while ((Get-Date) -lt $deadline) {
             }
         }
         if ($curMode -eq $PauseWhenMode) {
-            $wp = [System.Diagnostics.Process]::GetProcessById($proc.Id)
-            $wp.Refresh()
-            $hw = $wp.MainWindowHandle
-            if ($hw -ne [IntPtr]::Zero) {
-                [void][Rec2.Input]::PostMessage($hw, 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
-                Write-Host "Pause: posted WM_KEYDOWN(VK_ESCAPE) in mode $curMode"
-                $escAt = Get-Date
+            $last = if ($null -ne $escAt) { ((Get-Date) - $escAt).TotalSeconds } else { 99 }
+            if ($last -ge 1.0) {
+                $wp = [System.Diagnostics.Process]::GetProcessById($proc.Id)
+                $wp.Refresh()
+                $hw = $wp.MainWindowHandle
+                if ($hw -ne [IntPtr]::Zero) {
+                    [void][Rec2.Input]::PostMessage($hw, 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
+                    Write-Host "Pause: posted WM_KEYDOWN(VK_ESCAPE) in mode $curMode"
+                    $escAt = Get-Date
+                }
+            }
+            $escLeftAt = $null
+        } elseif ($curMode -ge 0) {
+            if ($null -eq $escLeftAt) { $escLeftAt = Get-Date }
+            if ($null -ne $escAt -and
+                ((Get-Date) - $escLeftAt).TotalSeconds -ge $CaptureAfter) {
+                New-Item -ItemType File -Path $trigger -Force | Out-Null
+                $escCaptureDone = $true
+                Write-Host "Pause: capturing the settled screen (mode $curMode)"
             }
         }
-    }
-    if ($null -ne $escAt -and -not $escCaptureDone -and
-        ((Get-Date) - $escAt).TotalSeconds -ge $CaptureAfter) {
-        New-Item -ItemType File -Path $trigger -Force | Out-Null
-        $escCaptureDone = $true
-        Write-Host "Pause: capturing the settled screen"
     }
 
     if ($captureList.Count -gt 0) {

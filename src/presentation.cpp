@@ -236,6 +236,38 @@ std::string NormalisePath(std::string s) {
     return s;
 }
 
+// A replacement file that is an exact 2x/4x enlargement of the retail sheet
+// keeps retail's UV layout: the game's sub-rectangle selects the same artwork,
+// just at more pixels. Sample that rectangle (like a retail texture) instead of
+// stretching the whole sheet, whose unused right/bottom side would otherwise
+// show up as empty space and push the art off-centre (the dungeon map case).
+bool ReplacementKeepsAtlas(void* texture, int texW, int texH) {
+    int rw = 0, rh = 0;
+    if (!tex::ReplacementRetailSize(texture, rw, rh)) return false;
+    if (rw <= 0 || rh <= 0 || texW <= 0 || texH <= 0) return false;
+    if (texW % rw != 0 || texH % rh != 0) return false;
+    const int mul = texW / rw;
+    return mul >= 2 && texH / rh == mul;
+}
+
+// UV span of the sheet a screen-space rule should display. A crop pins it
+// (`expand 0.625`); otherwise a replacement shows all of itself while a retail
+// texture - or an exact 2x/4x enlargement of it - keeps the sub-rectangle the
+// game sampled, whose unused side would otherwise show as empty space.
+void ResolveSampleSpan(float cropU, float cropV, bool replaced, bool atlas,
+                       float uSpan, float vSpan, float& wantU, float& wantV) {
+    if (cropU < 1.0f || cropV < 1.0f) {
+        wantU = cropU;
+        wantV = cropV;
+    } else if (replaced && !atlas) {
+        wantU = 1.0f;
+        wantV = 1.0f;
+    } else {
+        wantU = uSpan;
+        wantV = vSpan;
+    }
+}
+
 struct BatchRule {
     std::wstring anchor = L"centre";
     float offset = 0.0f;
@@ -244,6 +276,8 @@ struct BatchRule {
     bool byRect = false;  // left/right: align the rule rect, not the batch
     float rx0 = 0.0f;     // the rule's design rect (byRect rules)
     float rx1 = 0.0f;
+    float cropU = 1.0f;   // expand: artwork's share of the sheet (see config.h)
+    float cropV = 1.0f;
     const char* name = "centre";
 };
 
@@ -266,6 +300,17 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
             if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
                 continue;
             }
+            if (!rule.pathFilters.empty()) {
+                bool named = false;
+                for (const std::string& filter : rule.pathFilters) {
+                    if (!path.empty() &&
+                        path.find(filter) != std::string::npos) {
+                        named = true;
+                        break;
+                    }
+                }
+                if (!named) continue;
+            }
         } else if (path.empty() || path.find(rule.match) == std::string::npos) {
             continue;
         }
@@ -277,6 +322,8 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         out.rx1 = rule.x1;
         out.x0 = bx0;
         out.x1 = bx1;
+        out.cropU = rule.cropU;
+        out.cropV = rule.cropV;
         if (rule.anchor == L"left") {
             out.name = "left";
         } else if (rule.anchor == L"right") {
@@ -498,20 +545,23 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         if (tex::TextureSize(texture, texW, texH) && texW > 0 && texH > 0) {
             const float uSpan = u1 - u0;
             const float vSpan = v1 - v0;
-            if (replaced && uSpan > 0.0f && vSpan > 0.0f) {
+            const bool atlas = replaced && ReplacementKeepsAtlas(texture, texW, texH);
+            float wantU = 1.0f, wantV = 1.0f;
+            ResolveSampleSpan(rule.cropU, rule.cropV, replaced, atlas, uSpan,
+                              vSpan, wantU, wantV);
+            if (uSpan > 0.0f && vSpan > 0.0f &&
+                (wantU != uSpan || wantV != vSpan)) {
                 for (size_t i = 0; i < count; ++i) {
                     float* v = verts + i * stride;
-                    v[uIdx] = (v[uIdx] - u0) / uSpan;
-                    v[vIdx] = (v[vIdx] - v0) / vSpan;
+                    v[uIdx] = (v[uIdx] - u0) / uSpan * wantU;
+                    v[vIdx] = (v[vIdx] - v0) / vSpan * wantV;
                 }
                 u0 = 0.0f;
                 v0 = 0.0f;
-                u1 = 1.0f;
-                v1 = 1.0f;
+                u1 = wantU;
+                v1 = wantV;
             }
-            const float aspect = replaced
-                ? static_cast<float>(texW) / texH
-                : (uSpan * texW) / (vSpan * texH);
+            const float aspect = wantU * texW / (wantV * texH);
             const float width = static_cast<float>(g_plan.renderH) * aspect;
             scaleX = width / 640.0f;
             scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
@@ -551,20 +601,23 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         if (tex::TextureSize(texture, texW, texH)) {
             const float uSpan = u1 - u0;
             const float vSpan = v1 - v0;
-            if (replaced && uSpan > 0.0f && vSpan > 0.0f) {
+            const bool atlas = replaced && ReplacementKeepsAtlas(texture, texW, texH);
+            float wantU = 1.0f, wantV = 1.0f;
+            ResolveSampleSpan(rule.cropU, rule.cropV, replaced, atlas, uSpan,
+                              vSpan, wantU, wantV);
+            if (uSpan > 0.0f && vSpan > 0.0f &&
+                (wantU != uSpan || wantV != vSpan)) {
                 for (size_t i = 0; i < count; ++i) {
                     float* v = verts + i * stride;
-                    v[uIdx] = (v[uIdx] - u0) / uSpan;
-                    v[vIdx] = (v[vIdx] - v0) / vSpan;
+                    v[uIdx] = (v[uIdx] - u0) / uSpan * wantU;
+                    v[vIdx] = (v[vIdx] - v0) / vSpan * wantV;
                 }
                 u0 = 0.0f;
                 v0 = 0.0f;
-                u1 = 1.0f;
-                v1 = 1.0f;
+                u1 = wantU;
+                v1 = wantV;
             }
-            const float aspect = replaced
-                ? static_cast<float>(texW) / texH
-                : (uSpan * texW) / (vSpan * texH);
+            const float aspect = wantU * texW / (wantV * texH);
             if (aspect > 0.0f) {
                 // Height is always the screen height; the texture's own shape
                 // decides the width and anything left over stays BarsColor.

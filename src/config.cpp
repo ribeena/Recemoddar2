@@ -254,6 +254,27 @@ void LoadConfig(HMODULE self) {
                 const float minW = std::wcstof(width + 2, &end);
                 if (end && end != width + 2 && minW > 0.0f) rule.minW = minW;
             }
+            // Optional asset filter: `@0,0,390,480 path pause_endless = left 0`
+            // narrows a rect to one sheet (or a comma list of sheets), so a
+            // rule for one element of a shared layout cannot catch another
+            // screen's window that happens to sit in the same band.
+            const wchar_t* pathAt = std::wcsstr(p, L" path ");
+            if (pathAt) {
+                std::wstring list = ToLower(std::wstring(pathAt + 6));
+                size_t from = 0;
+                while (from <= list.size()) {
+                    const size_t comma = list.find(L',', from);
+                    std::wstring sub = Trim(list.substr(
+                        from, comma == std::wstring::npos ? std::wstring::npos
+                                                          : comma - from));
+                    for (wchar_t& c : sub) {
+                        if (c == L'\\') c = L'/';
+                    }
+                    if (!sub.empty()) rule.pathFilters.push_back(Narrow(sub));
+                    if (comma == std::wstring::npos) break;
+                    from = comma + 1;
+                }
+            }
         } else {
             std::wstring match = ToLower(key);
             for (wchar_t& c : match) {
@@ -288,6 +309,25 @@ void LoadConfig(HMODULE self) {
             if (!end || end == from) continue;
             rule.anchor = isLeft ? L"left" : L"right";
             rule.offset = inset;
+        } else if (value.compare(0, 7, L"expand ") == 0) {
+            // `expand 0.625[,0.95]`: only that fraction of the sheet's width
+            // (and height) is artwork, as the guild map is on a 1024x512
+            // atlas. Sample exactly that region, so the map shows whole and
+            // centred whether the mod ships the retail sheet or a 2x copy.
+            const wchar_t* from = value.c_str() + 7;
+            wchar_t* end = nullptr;
+            const float u = std::wcstof(from, &end);
+            if (!end || end == from || u <= 0.0f || u > 1.0f) continue;
+            float v = 1.0f;
+            if (*end == L',') {
+                const wchar_t* fromV = end + 1;
+                wchar_t* endV = nullptr;
+                v = std::wcstof(fromV, &endV);
+                if (!endV || endV == fromV || v <= 0.0f || v > 1.0f) continue;
+            }
+            rule.anchor = L"expand";
+            rule.cropU = u;
+            rule.cropV = v;
         } else if (value.compare(0, 7, L"spread ") == 0 ||
                    value.compare(0, 6, L"widen ") == 0) {
             // `spread 1.2`: push the batch away from the screen centre by 20%

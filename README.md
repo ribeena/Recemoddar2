@@ -124,20 +124,24 @@ the engine's own layout constants:
 ; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand |
 ;                           spread <factor> | widen <units> | <design units>
 ; either key may carry a width floor: ... w<design units>
+; an @rect key may add a sheet filter: ... path <substring>[,<substring>]
 ; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
 worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
-dungeonmap.tga        = expand            ; guild board map: a wider replacement
-                                          ; shows all of itself, not the 640 crop
+dungeonmap.tga        = expand 0.625      ; guild board map: art is the left
+                                          ; 62.5% of a 1024x512 atlas
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
-@0,0,260,120          = left              ; day clock + pix counter
+@0,0,260,120          = left 12 mode 6,8  ; day clock + pix counter
+@0,0,390,480 path pause_endless,item_win = left 0 mode 2,7,9
+@390,0,640,480 path pause_endless       = right 0 mode 2,7,9  ; pause right half
 ```
 
 `mode` takes the engine's screen-mode number (0 title, 1 dungeon, 5 dialogue,
-6 shop, 8 town map, 9 pause/report, 11 guild board, …). A rule without a scope
-applies on every screen; a scoped rule is skipped elsewhere, so a shop-only
-anchor can share a rect with the pause HUD without moving it.
+6 shop, 8 town map, 9 pause/report, 11 guild board, …) and goes on the **value**,
+after the anchor. A rule without a scope applies on every screen; a scoped rule
+is skipped elsewhere, so a shop-only anchor can share a rect with the pause HUD
+without moving it.
 
 The shop's bottom-left level bar / bottom-right gold display have no default
 rule: they are individual glyphs, and an open item window draws "Purchase
@@ -195,6 +199,21 @@ item-window text.
   sub-rectangle the game asked for, so white padding never appears. Use it for a
   screen whose backdrop should fill the frame while its UI stays put (the guild
   room, event/market backdrops).
+- `expand <u>[,<v>]` names the share of the sheet that actually holds the
+  artwork. Retail packs some screens into a wider atlas: the guild board map is
+  640×480 art in the left 62.5% of a 1024×512 sheet, and the game samples the
+  whole sheet, so a plain `expand` stretches the empty half into the frame and
+  pushes the paper off to the left. `0.625` (or `0.625,0.9375` for a sheet whose
+  art also stops short vertically) samples just the art and sizes the batch by
+  its real shape, centred. The number is a **fraction**, not a pixel size, so it
+  selects the same artwork whether the mod ships the retail sheet or an exact
+  2x/4x copy of it. Use plain `expand` when the replacement is already cropped
+  tightly to the art.
+- `path <substring>[,<substring>]` on an `@rect` key restricts the rect to those
+  sheets. Shared layouts put unrelated screens in the same design band (the pause
+  money/level cluster and the shop clock share the top-left rect), and a rect
+  alone would also catch an element of a *different* sheet that belongs to that
+  other screen.
 - `spread <factor>` moves a batch away from the frame centre by `factor-1` times
   its own distance, without changing its size. It spends the wide screen's extra
   room on the *gaps* between things: market/haggle characters and windows end up

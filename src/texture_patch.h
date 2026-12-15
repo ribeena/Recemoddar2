@@ -45,6 +45,13 @@ bool IsReplacementTexture(void* texture);
 // Pixel size of a bound D3D8 texture's level 0; false when unavailable.
 bool TextureSize(void* texture, int& width, int& height);
 
+// Retail sheet this replacement stands in for (the sizes LoadImage reported).
+// A replacement that is an exact 2x/4x enlargement of that sheet keeps the
+// retail UV layout, so a screen-space rule must sample the game's sub-rectangle
+// instead of stretching the whole (mostly unused) sheet. False for retail
+// textures and for replacements loaded without a source size.
+bool ReplacementRetailSize(void* texture, int& width, int& height);
+
 // Phase 4 material textures: create a texture from image bytes packed in a
 // .glb (or read from a mod file). `extension` is the lower-case extension
 // including the dot (".png", ".tga", ...); content sniffing covers the common

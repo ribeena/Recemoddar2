@@ -124,6 +124,8 @@ struct Override {
     int width = 0;
     int height = 0;
     uint64_t born = 0;               // present index at creation
+    int retailW = 0;                 // sheet the replacement stands in for
+    int retailH = 0;
     std::wstring file;
     bool logged = false;             // first bind has been reported
 };
@@ -871,7 +873,8 @@ void ApplyOverride(const char* path, void* previous, void* original,
     }
 
     EnterCriticalSection(&g_cs);
-    g_map[original] = Override{ours, decoded.width, decoded.height, g_present, file};
+    g_map[original] = Override{ours, decoded.width, decoded.height, g_present,
+                               retailW, retailH, file};
     g_ours.insert(ours);
     g_class[ours] = cls;
     g_paths[ours] = path;
@@ -1248,6 +1251,23 @@ bool TextureSize(void* texture, int& width, int& height) {
     width = static_cast<int>(desc.Width);
     height = static_cast<int>(desc.Height);
     return true;
+}
+
+bool ReplacementRetailSize(void* texture, int& width, int& height) {
+    width = 0;
+    height = 0;
+    if (!texture || !g_csInit) return false;
+    EnterCriticalSection(&g_cs);
+    bool found = false;
+    for (const auto& entry : g_map) {
+        if (entry.second.texture != texture) continue;
+        width = entry.second.retailW;
+        height = entry.second.retailH;
+        found = width > 0 && height > 0;
+        break;
+    }
+    LeaveCriticalSection(&g_cs);
+    return found;
 }
 
 void OnPresent() {

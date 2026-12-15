@@ -154,6 +154,22 @@ void AdjustPauseChar(midhook::Context& ctx) {
     *h += 32.0f;
 }
 
+// 0x00493683: the fusion panel's offscreen window. The retail game draws it at
+// design x = 640, i.e. just right of the 4:3 canvas, and slides it left as the
+// slot rows are picked. On a wide frame that canvas edge is 160 px inside the
+// window, so the panel would sit half-visible at the canvas edge. v1 stretched
+// this x across the full width; do the same in our layer: pick the design x
+// whose final screen position is the retail x widened to the frame
+// (designX * renderW/640). The window is then fully past the right edge and
+// slides in, as it did in v1.
+void AdjustFusion(midhook::Context& ctx) {
+    float* x = reinterpret_cast<float*>(ctx.ebp - 0x4C);
+    const present::LayerView layer = present::CurrentLayer();
+    const float renderW = static_cast<float>(present::RenderWidth());
+    if (layer.sx <= 0.0f || renderW <= 0.0f) return;
+    *x = (*x * (renderW / 640.0f) - layer.offX) / layer.sx;
+}
+
 struct HookEntry {
     uintptr_t va;
     midhook::Fn handler;
@@ -168,6 +184,7 @@ const HookEntry kHooks[] = {
     { 0x0045cef1, AdjustEquipmentBack, "EquipmentBack" },
     { 0x0045d175, AdjustEquipmentInfo, "EquipmentInfo" },
     { 0x00480c44, AdjustPauseChar,     "PauseChar" },
+    { 0x00493683, AdjustFusion,         "Fusion" },
 };
 
 int g_installed = 0;

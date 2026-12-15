@@ -169,6 +169,11 @@ struct HudRule {
     float x1 = 0.0f;
     float y1 = 0.0f;
 
+    // Optional `path a,b` on a rect key: restrict the rect to those sheets, so
+    // a rule for one element of a shared layout cannot catch another screen's
+    // window in the same band. Empty = every path.
+    std::vector<std::string> pathFilters;
+
     // Optional `w<units>` on either key: also require the batch to be at least
     // this wide in design units. Separates a full-width letterbox bar from a
     // small HUD sprite that happens to sit in the same band.
@@ -186,6 +191,14 @@ struct HudRule {
     // while the engine is in one of those screen modes (the same dispatch
     // global the frame loop reads). Default: every mode.
     unsigned modes = ~0u;
+
+    // `expand 0.625[,0.95]` on the value: the artwork occupies only that
+    // fraction of the sheet's width (and height, default all of it), as the
+    // guild map does inside a 1024x512 atlas. Scale-invariant, so it selects
+    // the same artwork from the retail sheet and from an exact 2x/4x
+    // enlargement of it. 1,1 (the default) means "no crop".
+    float cropU = 1.0f;
+    float cropV = 1.0f;
 };
 
 // Widescreen HUD pass: per-batch anchoring of the 2D layer.
