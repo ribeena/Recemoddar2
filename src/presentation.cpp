@@ -433,8 +433,12 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     // art. The `bars` rule itself must still match, or the frame would toggle
     // between native-shape and 4:3 layout every other frame. (`expand` only
     // moves its own batch, so ordinary rules still apply on those frames.)
+    // `left` / `right` stay valid: they are measured from the layer's own edge
+    // below, so on a `bars` frame the inset follows the backdrop's art instead
+    // of drifting away from it (the day/time clock sits inside the art whether
+    // the backdrop is a 4:3 atlas or a 16:9 replacement).
     if ((g_layerFrame || g_layerFrameNext) && rule.name[0] != 'b' &&
-        rule.name[0] != 'g') {
+        rule.name[0] != 'g' && rule.name[0] != 'l' && rule.name[0] != 'r') {
         rule = BatchRule{};
     }
 
@@ -451,12 +455,21 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         // `rule.offset` is the inset in design units (`left 12`).
         shift = rule.byRect ? (rule.offset - rule.rx0) * g_layer.sx
                             : rule.offset * g_layer.sx;
+        // On a `bars` frame the canvas is placed by the backdrop, so the inset
+        // is measured from the art's left edge.
+        if (g_layerFrame || g_layerFrameNext) shift += g_layer.offX;
     } else if (rule.name[0] == 'r') {   // right
-        shift = rule.byRect
-                    ? static_cast<float>(g_renderW) -
-                          (rule.rx1 + rule.offset) * g_layer.sx
-                    : static_cast<float>(g_renderW) -
-                          (rule.x1 + rule.offset) * g_layer.sx;
+        if (g_layerFrame || g_layerFrameNext) {
+            shift = g_layer.offX + g_layer.width -
+                    (rule.byRect ? (rule.rx1 + rule.offset)
+                                 : (rule.x1 + rule.offset)) * g_layer.sx;
+        } else {
+            shift = rule.byRect
+                        ? static_cast<float>(g_renderW) -
+                              (rule.rx1 + rule.offset) * g_layer.sx
+                        : static_cast<float>(g_renderW) -
+                              (rule.x1 + rule.offset) * g_layer.sx;
+        }
     } else if (rule.name[0] == 'o') {   // offset
         shift = g_layer.offX + rule.offset * g_layer.sy;
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {

@@ -158,7 +158,9 @@ item-window text.
   (`bmp\item_win.tga`), so rects are the practical key for it.
 - **`w<number>`** on either key rejects batches narrower than that many design
   units. It separates a full-width letterbox bar from a small sprite that
-  happens to sit in the same strip. (`>=` is not usable: the ini parser splits
+  happens to sit in the same strip, and it keeps a text line crossing a HUD
+  rect out of the move (the shipped level/XP rule uses `w20`, while single
+  glyphs are about 10 units wide). (`>=` is not usable: the ini parser splits
   key and value at the first `=`.)
 - `left` / `right` pull a batch to the real screen edge. For a path key that is
   the batch's own edge; for an `@rect` key the **rect's** edge is aligned, so
@@ -180,8 +182,10 @@ item-window text.
   samples, so white padding never appears. Use it for retail 4:3 art whose
   other elements (map markers, window frames) are positioned in the same design
   space and would drift if the art alone were stretched. On a `bars` frame the
-  placement rules are ignored, so `left` / `right` do not push HUD pieces out of
-  the art. A HUD batch can be submitted before the background one, so the
+  other placement rules are ignored, and `left` / `right` are measured from the
+  art's own edge, so a HUD inset (the day/time clock's 12 units) stays inside
+  the backdrop whether it is a retail 4:3 atlas or a 16:9 replacement. A HUD
+  batch can be submitted before the background one, so the
   decision is carried into the next frame; a steady screen settles after one
   frame.
 - `expand` is like `bars` but applies to **that batch only**: the backdrop is
