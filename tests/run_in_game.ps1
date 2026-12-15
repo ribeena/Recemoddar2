@@ -27,6 +27,11 @@ param(
     [string]$CaptureFrames = "",
     [int]$TestRecreateAt = 0,
     [int]$TestResetAt = 0,
+    [int]$TestModeAt = 0,
+    [int]$TestMode = -1,
+    [int]$TestPage = 0,
+    [int]$TestModeFrom = -1,
+    [int]$TestModeHold = 60,
     [int]$LogLevel  = 2,
     # The log stops silently once this many MB are written, so raise it when a
     # test needs to cover a long stretch of gameplay.
@@ -58,6 +63,14 @@ param(
     [switch]$AutoConfirm,
     [int]$ConfirmCount = 0,
     [string]$KeyScript = "",
+    [string]$PressScript = "",
+    [string]$MsgScript = "",
+    # Post WM_KEYDOWN(VK) once the game has been in this mode for a moment, then
+    # drop the hot-capture trigger a couple of seconds later. This is how the
+    # pause menu is reached from a replay: the mode id is state, not a timestamp,
+    # so replay drift cannot miss it.
+    [int]$PauseWhenMode = -1,
+    [double]$CaptureAfter = 2.5,
     [string]$Record = "",
     [string]$Replay = "",
     [string]$ModsDir = "",
@@ -207,9 +220,14 @@ FPSCap=0
 BarsColor=000000
 CaptureFrame=$(if ($CaptureFrames) { ($CaptureFrames -replace '\s','') } else { $CaptureFrame })
 CaptureFile=recemoddar2_capture.bmp
-CaptureTrigger=$(if ($Record) { 'capture.now' } else { '' })
+CaptureTrigger=capture.now
 TestRecreateAt=$TestRecreateAt
 TestResetAt=$TestResetAt
+TestModeAt=$TestModeAt
+TestMode=$TestMode
+TestPage=$TestPage
+TestModeFrom=$TestModeFrom
+TestModeHold=$TestModeHold
 
 [Widescreen]
 LogLayout=$HudLogLayout
@@ -280,6 +298,8 @@ function Initialize-Input {
     if (-not ("Rec2.Input" -as [type])) {
         Add-Type -Namespace Rec2 -Name Input -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+[DllImport("user32.dll", CharSet=CharSet.Ansi)] public static extern IntPtr FindWindowA(string cls, string title);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -339,6 +359,34 @@ if ($KeyScript) {
     }
 }
 $stepIndex = 0
+# Real keyboard presses (keybd_event) for keys the DirectInput replay proxy
+# cannot deliver, e.g. ESC, which the game reads outside its bindings. Only use
+# this without -Replay/-KeyScript: the injector replaces the keyboard device, so
+# a real key would never be sampled.
+$pressSteps = @()
+if ($PressScript) {
+    foreach ($part in $PressScript.Split(';')) {
+        if (-not $part.Trim()) { continue }
+        $kv = $part.Split(':')
+        if ($kv.Count -ne 2) { throw "Bad -PressScript step '$part' (expected time:VK)" }
+        $pressSteps += [pscustomobject]@{ t = [double]$kv[0]; vk = [Convert]::ToByte($kv[1], 16) }
+    }
+}
+$pressIndex = 0
+# Window-message presses: the engine opens the pause straight from
+# WM_KEYDOWN(VK_ESCAPE) in its window procedure, so a posted message reaches it
+# even when the window does not have focus (which blocks DirectInput).
+$msgSteps = @()
+if ($MsgScript) {
+    foreach ($part in $MsgScript.Split(';')) {
+        if (-not $part.Trim()) { continue }
+        $kv = $part.Split(':')
+        if ($kv.Count -ne 2) { throw "Bad -MsgScript step '$part' (expected time:VK)" }
+        $msgSteps += [pscustomobject]@{ t = [double]$kv[0]; vk = [IntPtr][Convert]::ToInt32($kv[1], 16) }
+    }
+}
+$msgIndex = 0
+if ($msgSteps.Count -gt 0) { Write-Host ("Window-message keys queued: " + $msgSteps.Count) }
 function Set-HeldKeys([string]$text) {
     if ($text) {
         Set-Content -LiteralPath $keyFile -Value $text -Encoding ASCII
@@ -369,6 +417,8 @@ $recordSeen = $false
 $trigger = Join-Path $Dest "capture.now"
 Remove-Item -LiteralPath $trigger -ErrorAction SilentlyContinue
 $recordLines = 0
+$escAt = $null
+$escCaptureDone = $false
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 250
     if ($proc.HasExited) { break }
@@ -448,6 +498,62 @@ while ((Get-Date) -lt $deadline) {
                 $step.dik)
             $stepIndex++
         }
+    }
+
+    if ($msgIndex -lt $msgSteps.Count) {
+        $ms = $msgSteps[$msgIndex]
+        if (((Get-Date) - $start).TotalSeconds -ge $ms.t) {
+            $wp = [System.Diagnostics.Process]::GetProcessById($proc.Id)
+            $wp.Refresh()
+            $hw = $wp.MainWindowHandle
+            if ($hw -ne [IntPtr]::Zero) {
+                $okDown = [Rec2.Input]::PostMessage($hw, 0x100, $ms.vk, [IntPtr]::Zero)
+                Start-Sleep -Milliseconds 60
+                $okUp = [Rec2.Input]::PostMessage($hw, 0x101, $ms.vk, [IntPtr]::Zero)
+                Write-Host ("Message key: {0}s VK 0x{1:X2} hwnd={2} down={3} up={4}" -f
+                    $ms.t, $ms.vk, $hw, $okDown, $okUp)
+            } else {
+                Write-Host "Message key: game window not found"
+            }
+            $msgIndex++
+        }
+    }
+
+    if ($pressIndex -lt $pressSteps.Count) {
+        $ps = $pressSteps[$pressIndex]
+        if (((Get-Date) - $start).TotalSeconds -ge $ps.t) {
+            Send-Key $ps.vk
+            Write-Host ("Real key: {0}s VK 0x{1:X2}" -f $ps.t, $ps.vk)
+            $pressIndex++
+        }
+    }
+
+    if ($PauseWhenMode -ge 0 -and $null -eq $escAt) {
+        $curMode = -1
+        if (Test-Path $log) {
+            $tail = Get-Content -LiteralPath $log -Tail 40 -ErrorAction SilentlyContinue
+            for ($i = $tail.Count - 1; $i -ge 0; $i--) {
+                if ($tail[$i] -match 'pulse \d+ t=\d+ mode=(\d+)') {
+                    $curMode = [int]$Matches[1]; break
+                }
+            }
+        }
+        if ($curMode -eq $PauseWhenMode) {
+            $wp = [System.Diagnostics.Process]::GetProcessById($proc.Id)
+            $wp.Refresh()
+            $hw = $wp.MainWindowHandle
+            if ($hw -ne [IntPtr]::Zero) {
+                [void][Rec2.Input]::PostMessage($hw, 0x100, [IntPtr]0x1B, [IntPtr]::Zero)
+                Write-Host "Pause: posted WM_KEYDOWN(VK_ESCAPE) in mode $curMode"
+                $escAt = Get-Date
+            }
+        }
+    }
+    if ($null -ne $escAt -and -not $escCaptureDone -and
+        ((Get-Date) - $escAt).TotalSeconds -ge $CaptureAfter) {
+        New-Item -ItemType File -Path $trigger -Force | Out-Null
+        $escCaptureDone = $true
+        Write-Host "Pause: capturing the settled screen"
     }
 
     if ($captureList.Count -gt 0) {

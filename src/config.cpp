@@ -107,7 +107,11 @@ void LoadConfig(HMODULE self) {
     d.menuBar = ToLower(readString(L"Display", L"MenuBar", L"alt"));
     d.testRecreateAt = readInt(L"Display", L"TestRecreateAt", 0);
     d.testResetAt = readInt(L"Display", L"TestResetAt", 0);
-
+    d.testModeAt = readInt(L"Display", L"TestModeAt", 0);
+    d.testMode = readInt(L"Display", L"TestMode", -1);
+    d.testPage = readInt(L"Display", L"TestPage", 0);
+    d.testModeFrom = readInt(L"Display", L"TestModeFrom", -1);
+    d.testModeHold = readInt(L"Display", L"TestModeHold", 60);
     std::wstring bars = readString(L"Display", L"BarsColor", L"000000");
     d.barsColor = static_cast<DWORD>(std::wcstoul(bars.c_str(), nullptr, 16)) & 0x00FFFFFFu;
 
@@ -242,6 +246,29 @@ void LoadConfig(HMODULE self) {
             value == L"center" || value == L"fill" || value == L"bars" ||
             value == L"expand") {
             rule.anchor = (value == L"center") ? L"centre" : value;
+        } else if (value.compare(0, 5, L"left ") == 0 ||
+                   value.compare(0, 6, L"right ") == 0) {
+            // `left 12` / `right 12`: the same anchor with a design-unit inset
+            // from the frame edge (the clock sits flush at 0 otherwise).
+            const bool isLeft = value[0] == L'l';
+            wchar_t* end = nullptr;
+            const wchar_t* from = value.c_str() + (isLeft ? 5 : 6);
+            const float inset = std::wcstof(from, &end);
+            if (!end || end == from) continue;
+            rule.anchor = isLeft ? L"left" : L"right";
+            rule.offset = inset;
+        } else if (value.compare(0, 7, L"spread ") == 0 ||
+                   value.compare(0, 6, L"widen ") == 0) {
+            // `spread 1.2`: push the batch away from the screen centre by 20%
+            // of its distance (market characters/windows), keeping its size.
+            // `widen 750`: rescale the batch to 750 design units, centred.
+            const bool isSpread = value[0] == L's';
+            wchar_t* end = nullptr;
+            const wchar_t* from = value.c_str() + (isSpread ? 7 : 6);
+            const float n = std::wcstof(from, &end);
+            if (!end || end == from || n <= 0.0f) continue;
+            rule.anchor = isSpread ? L"spread" : L"widen";
+            rule.offset = n;
         } else {
             wchar_t* end = nullptr;
             const float offset = std::wcstof(value.c_str(), &end);

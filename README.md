@@ -119,11 +119,15 @@ the engine's own layout constants:
 
 ```ini
 [HUD]
-; <asset path substring>   = left | right | centre | fill | bars | expand | <design units>
-; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand | <design units>
+; <asset path substring>   = left | right | centre | fill | bars | expand |
+;                           spread <factor> | widen <units> | <design units>
+; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand |
+;                           spread <factor> | widen <units> | <design units>
 ; either key may carry a width floor: ... w<design units>
 worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
+dungeonmap.tga        = expand            ; guild board map: a wider replacement
+                                          ; shows all of itself, not the 640 crop
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left              ; day clock + pix counter
@@ -132,8 +136,9 @@ bmp/system.bmp        = fill              ; cinematic bars span the full width
 The shop's bottom-left level bar / bottom-right gold display have no default
 rule: they are individual glyphs, and an open item window draws "Purchase
 Price" / "Number possessed" from the same font in the same 640×480 band, so a
-`@rect` rule would tear those labels apart. Screen-scoped rules would be needed
-to anchor them safely.
+`@rect` rule would tear those labels apart. A key that also bounds x (e.g.
+`@-8,420,200,480`) keeps the rule on the narrow left cluster and clears the
+item-window text.
 
 - The town map is spelled `worldmap_nomal.bmp` (one `a`) in the retail data.
   Override files have to mirror that stem exactly (`mods/bmp/worldmap_nomal.png`);
@@ -176,6 +181,14 @@ to anchor them safely.
   sub-rectangle the game asked for, so white padding never appears. Use it for a
   screen whose backdrop should fill the frame while its UI stays put (the guild
   room, event/market backdrops).
+- `spread <factor>` moves a batch away from the frame centre by `factor-1` times
+  its own distance, without changing its size. It spends the wide screen's extra
+  room on the *gaps* between things: market/haggle characters and windows end up
+  further apart instead of huddled on the centred 4:3 canvas. `factor` is a
+  multiplier (`1.2` = 20% further out), not a design-unit amount.
+- `widen <units>` redraws a batch `<units>` wide in 640×480 design units,
+  centred on the frame. Art wider than the 4:3 canvas (the dungeon floor map) is
+  then shown whole instead of being cropped at the canvas edge.
 - **Rules are evaluated per batch**, not per quad, so text runs and rotated
   sprites are never split. They are first-match-wins in file order.
 - A batch that draws one of the game's own **render targets** (the dungeon

@@ -49,6 +49,18 @@ struct DisplayConfig {
     // the default-pool release/rebuild path (TestRecreateAt only rebuilds the
     // offscreen).
     int testResetAt = 0;
+
+    // Test aid: write the game's mode/page globals at this present index, so a
+    // menu screen can be reached from a replay (the pause menu is bound to a
+    // key the replay proxy cannot deliver).
+    int testModeAt = 0;
+    int testMode = -1;
+    int testPage = 0;
+    // Only force it once the game is already on this mode (-1 = any). Use it to
+    // jump into a follow-on screen only after its resources have loaded.
+    int testModeFrom = -1;
+    // Frames to wait after the mode appears, so the screen's objects exist.
+    int testModeHold = 60;
 };
 
 struct FilteringConfig {
@@ -162,8 +174,13 @@ struct HudRule {
     // small HUD sprite that happens to sit in the same band.
     float minW = 0.0f;
 
-    std::wstring anchor;   // left | right | centre | fill | bars | offset
-    float offset = 0.0f;   // design units, only for the numeric form
+    // Anchor for this batch (or rect cluster):
+    //   left/right/centre/fill/bars/expand/spread/widen/offset
+    // `spread N` pushes the batch away from the screen centre by N-1 times its
+    // own distance, keeping its size; `widen N` rescales it to N design units
+    // wide, centred. Both read `offset`.
+    std::wstring anchor;
+    float offset = 0.0f;   // design units, or the factor for `spread`
 };
 
 // Widescreen HUD pass: per-batch anchoring of the 2D layer.

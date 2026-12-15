@@ -130,6 +130,7 @@ bool g_captured = false;
 size_t g_captureIndex = 0;    // next entry in display.captureFrames to write
 unsigned g_hotCaptures = 0;   // hot-trigger captures written this run
 bool g_testResetIssued = false;
+bool g_testModeIssued = false;
 bool g_loggedWindow = false;
 bool g_loggedForeignTarget = false;
 bool g_loggedFilter2d = false;
@@ -278,6 +279,10 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
             out.name = "bars";
         } else if (rule.anchor == L"expand") {
             out.name = "expand";
+        } else if (rule.anchor == L"spread") {
+            out.name = "spread";
+        } else if (rule.anchor == L"widen") {
+            out.name = "widen";
         } else if (rule.anchor == L"offset") {
             out.name = "offset";
         } else {
@@ -426,6 +431,7 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     }
 
     float shift = g_layer.offX;
+    float spreadMove = 0.0f;
     float scaleX = g_layer.sx;
     float scaleY = g_layer.sy;
     float offsetY = g_layer.offY;
@@ -434,11 +440,15 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         // A rect rule marks a HUD cluster: shift the whole rect's left edge to
         // the screen edge so the pieces keep their relative layout. A path rule
         // moves the design origin (full-width art starts at x=0 anyway).
-        shift = rule.byRect ? -rule.rx0 * g_layer.sx : 0.0f;
+        // `rule.offset` is the inset in design units (`left 12`).
+        shift = rule.byRect ? (rule.offset - rule.rx0) * g_layer.sx
+                            : rule.offset * g_layer.sx;
     } else if (rule.name[0] == 'r') {   // right
         shift = rule.byRect
-                    ? static_cast<float>(g_renderW) - rule.rx1 * g_layer.sx
-                    : static_cast<float>(g_renderW) - rule.x1 * g_layer.sx;
+                    ? static_cast<float>(g_renderW) -
+                          (rule.rx1 + rule.offset) * g_layer.sx
+                    : static_cast<float>(g_renderW) -
+                          (rule.x1 + rule.offset) * g_layer.sx;
     } else if (rule.name[0] == 'o') {   // offset
         shift = g_layer.offX + rule.offset * g_layer.sy;
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
@@ -487,6 +497,23 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
             shift = (static_cast<float>(g_plan.renderW) - width) * 0.5f;
             offsetY = 0.0f;
         }
+    } else if (rule.name[0] == 'w' && rule.offset > 1.0f &&
+               bx1 - bx0 > 1.0f) {
+        // widen: draw the batch `offset` design units wide, centred on the
+        // frame, so art wider than the 4:3 canvas (the dungeon floor map) fits
+        // instead of being cropped at the canvas edge.
+        scaleX = rule.offset * g_layer.sy / (bx1 - bx0);
+        shift = static_cast<float>(g_renderW) * 0.5f -
+                (bx0 + bx1) * 0.5f * scaleX;
+    } else if (rule.name[0] == 's') {
+        // spread: move the batch away from the frame centre by (factor-1)
+        // times its own distance, without changing its size, so a wider screen
+        // puts its extra room into the gap between characters and windows.
+        const float designCentre =
+            rule.byRect ? (rule.rx0 + rule.rx1) * 0.5f : (bx0 + bx1) * 0.5f;
+        const float screenCentre = designCentre * g_layer.sx + g_layer.offX;
+        spreadMove = (screenCentre - static_cast<float>(g_renderW) * 0.5f) *
+                     (rule.offset - 1.0f);
     } else if (rule.name[0] == 'b') {
         // bars: native-aspect UI backdrop for screens whose sprites and
         // markers are laid out in the same design space (town map, guild).
@@ -537,6 +564,7 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         const float dy = v[1] * invW;
         v[0] = (fillScale > 0.0f) ? dx * fillScale + shift
                                   : dx * scaleX + shift;
+        v[0] += spreadMove;
         v[1] = dy * scaleY + offsetY;
     }
 
@@ -1444,6 +1472,70 @@ void BeforeFrame(void* device) {
         g_totalPresents == static_cast<uint64_t>(Cfg().display.testResetAt)) {
         g_testResetIssued = true;
         ResetDeviceNow(device, "test");
+    }
+    if (Cfg().display.testModeAt > 0 && Cfg().display.testMode >= 0 &&
+        !g_testModeIssued &&
+        g_totalPresents >= static_cast<uint64_t>(Cfg().display.testModeAt) &&
+        patch::KnownRetail()) {
+        // The pause menu is bound to a key the replay proxy cannot deliver, so
+        // a test build can open it the way the engine does: Menu_SetPage(0)
+        // starts the same transition, and the frame loop switches the mode when
+        // the fade counter reaches its step. Writing the mode global directly
+        // skips the transition and renders nothing.
+        const int limit = Cfg().display.testModeFrom;
+        const unsigned long cur =
+            *reinterpret_cast<volatile unsigned long*>(0x438B1C0u);
+        static int held = 0;
+        if (limit >= 0 && cur != static_cast<unsigned long>(limit)) {
+            held = 0;
+        } else if (++held >= Cfg().display.testModeHold) {
+            held = 0;
+            const auto u32 = [](unsigned addr) {
+                return *reinterpret_cast<volatile unsigned*>(
+                    static_cast<uintptr_t>(addr));
+            };
+            const auto i32 = [](unsigned addr) {
+                return *reinterpret_cast<volatile int*>(
+                    static_cast<uintptr_t>(addr));
+            };
+            const unsigned savePtr = u32(0x68DD2F0u);
+            const unsigned save0 = savePtr ? u32(savePtr) : 0xDEADu;
+            const unsigned slot =
+                0x44E3798u + u32(0x438B1E0u) * 0x2DFC8u;
+            using PredFn = int(__cdecl*)();
+            const int busy = reinterpret_cast<PredFn>(0x434DD6u)();
+            LogAt(1,
+                  "test: try page %d (mode %lu present %llu) fade=%u busy=%u "
+                  "page=%u b1c8=%u save=%08X/%08X cc08=%u b928=%u b924=%u "
+                  "b4e0=%u af34=%d b148=%d bf7c=%u",
+                  Cfg().display.testPage, cur,
+                  static_cast<unsigned long long>(g_totalPresents),
+                  u32(0x6A49998u), u32(0x6A4995Cu), u32(0x6A4997Cu),
+                  u32(0x438B1C8u), savePtr, save0, u32(0x438CC08u),
+                  u32(0x438B928u), u32(0x438B924u), u32(0x438B4E0u),
+                  i32(0x438AF34u), i32(0x438B148u), u32(0x438BF7Cu));
+            LogAt(1, "test: slotbytes %02X %02X %02X %02X predicate=%d",
+                  *reinterpret_cast<volatile unsigned char*>(
+                      static_cast<uintptr_t>(slot + 0x2BCD8)),
+                  *reinterpret_cast<volatile unsigned char*>(
+                      static_cast<uintptr_t>(slot + 0x2BCED)),
+                  *reinterpret_cast<volatile unsigned char*>(
+                      static_cast<uintptr_t>(slot + 0x2BCF0)),
+                  *reinterpret_cast<volatile unsigned char*>(
+                      static_cast<uintptr_t>(slot + 0x2BCFD)),
+                  busy);
+            using SetPageFn = void(__cdecl*)(int);
+            reinterpret_cast<SetPageFn>(0x453384u)(Cfg().display.testPage);
+            const unsigned fadeAfter = u32(0x6A49998u);
+            if (fadeAfter != 0 || u32(0x438B1C0u) == 9) {
+                g_testModeIssued = true;
+                LogAt(1, "test: transition started fade=%u mode=%lu",
+                      fadeAfter, u32(0x438B1C0u));
+            } else {
+                LogAt(1, "test: refused (fade=%u mode=%lu), will retry",
+                      fadeAfter, u32(0x438B1C0u));
+            }
+        }
     }
 }
 

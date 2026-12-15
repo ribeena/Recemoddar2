@@ -132,6 +132,28 @@ void AdjustEquipmentInfo(midhook::Context& ctx) {
     *y += 500.0f;
 }
 
+// 0x00480c44: the pause screen's character portrait (v1's AdjustPauseChar).
+// The engine lays the 512x512 portrait out at a fixed design rect; v1 widened
+// it by 32 design units on both axes in widescreen so the composition uses the
+// extra room instead of leaving the character at 4:3 size. The portrait's own
+// art keeps its shape because the extra size goes into transparent margin.
+void AdjustPauseChar(midhook::Context& ctx) {
+    float* w = reinterpret_cast<float*>(ctx.ebp - 0x1C);
+    float* h = reinterpret_cast<float*>(ctx.ebp - 0x18);
+    const float renderW = static_cast<float>(present::RenderWidth());
+    const float renderH = static_cast<float>(present::RenderHeight());
+    if (renderW <= 0.0f || renderH <= 0.0f) return;
+    if (renderW * 3.0f <= renderH * 4.0f) return;   // 4:3 or narrower
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LogAt(1, "ws: PauseChar w=%.1f h=%.1f -> w=%.1f h=%.1f",
+              *w, *h, *w + 32.0f, *h + 32.0f);
+    }
+    *w += 32.0f;
+    *h += 32.0f;
+}
+
 struct HookEntry {
     uintptr_t va;
     midhook::Fn handler;
@@ -145,6 +167,7 @@ const HookEntry kHooks[] = {
     { 0x0046ce66, AdjustEventFade,   "EventFade2" },
     { 0x0045cef1, AdjustEquipmentBack, "EquipmentBack" },
     { 0x0045d175, AdjustEquipmentInfo, "EquipmentInfo" },
+    { 0x00480c44, AdjustPauseChar,     "PauseChar" },
 };
 
 int g_installed = 0;
