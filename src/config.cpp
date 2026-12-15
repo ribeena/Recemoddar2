@@ -196,6 +196,37 @@ void LoadConfig(HMODULE self) {
         if (key.empty() || value.empty()) continue;
 
         HudRule rule;
+
+        // Optional mode scope: `... mode 6` or `... mode 2,7,9` restricts the
+        // rule to those screens, so a shop rule can't move the pause cluster
+        // that happens to share its rect. A malformed list drops the line
+        // rather than silently applying everywhere.
+        const size_t modeAt = value.find(L" mode ");
+        if (modeAt != std::wstring::npos) {
+            unsigned mask = 0;
+            const std::wstring list = value.substr(modeAt + 6);
+            const wchar_t* p = list.c_str();
+            bool ok = false;
+            while (*p) {
+                wchar_t* end = nullptr;
+                const long mode = std::wcstol(p, &end, 10);
+                if (end == p || mode < 0 || mode > 31) { ok = false; break; }
+                mask |= 1u << mode;
+                ok = true;
+                p = end;
+                if (*p == L',') {
+                    ++p;
+                } else if (*p) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            rule.modes = mask;
+            value.erase(modeAt);
+            value = Trim(value);
+        }
+
         if (!key.empty() && key[0] == L'@') {
             const wchar_t* p = key.c_str() + 1;
             float values[4] = {};

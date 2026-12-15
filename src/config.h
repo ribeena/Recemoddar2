@@ -181,6 +181,11 @@ struct HudRule {
     // wide, centred. Both read `offset`.
     std::wstring anchor;
     float offset = 0.0f;   // design units, or the factor for `spread`
+
+    // Optional `mode 6` / `mode 2,7,9` suffix on the value: apply the rule only
+    // while the engine is in one of those screen modes (the same dispatch
+    // global the frame loop reads). Default: every mode.
+    unsigned modes = ~0u;
 };
 
 // Widescreen HUD pass: per-batch anchoring of the 2D layer.

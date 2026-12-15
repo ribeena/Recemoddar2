@@ -124,6 +124,7 @@ the engine's own layout constants:
 ; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand |
 ;                           spread <factor> | widen <units> | <design units>
 ; either key may carry a width floor: ... w<design units>
+; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
 worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
 dungeonmap.tga        = expand            ; guild board map: a wider replacement
@@ -132,6 +133,11 @@ bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left              ; day clock + pix counter
 ```
+
+`mode` takes the engine's screen-mode number (0 title, 1 dungeon, 5 dialogue,
+6 shop, 8 town map, 9 pause/report, 11 guild board, …). A rule without a scope
+applies on every screen; a scoped rule is skipped elsewhere, so a shop-only
+anchor can share a rect with the pause HUD without moving it.
 
 The shop's bottom-left level bar / bottom-right gold display have no default
 rule: they are individual glyphs, and an open item window draws "Purchase

@@ -247,13 +247,21 @@ struct BatchRule {
     const char* name = "centre";
 };
 
-// First matching [HUD] line for a batch, using its design-space bounds.
+// First matching [HUD] line for a batch, using its design-space bounds. Rules
+// carrying a `mode` scope only match on those screens.
 BatchRule MatchBatch(const std::string& path, float bx0, float by0,
                      float bx1, float by1) {
     BatchRule out;
     const float cx = (bx0 + bx1) * 0.5f;
     const float cy = (by0 + by1) * 0.5f;
+    // Mode 0..12 fit in five bits; clamp so the shift is always defined. On a
+    // build whose mode global isn't the retail one, only unscoped rules apply.
+    const unsigned mode = patch::KnownRetail()
+        ? (*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u)
+        : 31u;
+    const unsigned modeBit = 1u << mode;
     for (const HudRule& rule : Cfg().hud.rules) {
+        if (!(rule.modes & modeBit)) continue;
         if (rule.byRect) {
             if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
                 continue;
