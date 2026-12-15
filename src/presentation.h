@@ -42,6 +42,20 @@ void OnDrawPrimitiveUP(DWORD* frame);
 
 bool Active();
 
+// The 2D layer map for the frame being drawn: design (raw/2) units are placed
+// at screen x = design * sx + offX. Exposed for the mid-function hooks, which
+// have to rewrite the game's own quad locals to hit a screen rectangle.
+struct LayerView {
+    float sx = 1.0f;
+    float sy = 1.0f;
+    float offX = 0.0f;
+    float offY = 0.0f;
+    float width = 0.0f;
+};
+LayerView CurrentLayer();
+int RenderWidth();
+int RenderHeight();
+
 // Register a texture the game created as its own render target (e.g. the
 // dungeon pause/echo surfaces).  These are tracked so the 2D batcher can
 // auto-apply `fill` to them.

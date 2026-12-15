@@ -178,9 +178,37 @@ to anchor them safely.
   room, event/market backdrops).
 - **Rules are evaluated per batch**, not per quad, so text runs and rotated
   sprites are never split. They are first-match-wins in file order.
+- A batch that draws one of the game's own **render targets** (the dungeon
+  pause/echo pass) has no asset path, so it is matched automatically: its drawn
+  quad is mapped onto the whole frame on both axes. That is what makes the echo
+  backdrop cover a 16:9 window instead of the centred 4:3 slice. The first few
+  such batches are logged as `echo:` lines (LogLevel 1) so the geometry is
+  visible if a screen still looks off.
 
 The sample rules ship active, so `Aspect=wide` anchors the shop HUD without
 extra configuration.
+
+### Mid-function hooks (`[Widescreen] EnableMidHooks`)
+
+A few quads are built from locals the game has already fixed before the batch
+reaches the device, and they carry no asset path a `[HUD]` rule could match: the
+title-screen background (and its fade copy) and the event/cutscene fade
+rectangle. Those are hooked at their call sites (`0x49c6fb`, `0x49c763`,
+`0x46d7da`, `0x46ce66`) and rewritten so the quad covers the window.
+
+The hook mechanism (`mid_hook.cpp`) hooks `call rel32` sites only: it saves every
+GP register and the flags, runs the handler with `ebp`/`esp`, restores, then
+re-emits the call against the same absolute target. No length disassembler is
+needed because every supported site is a single 5-byte call, and any other
+instruction is refused at install time with a log line.
+
+The layout hooks the v1 mod installed (guild portrait and price parchment,
+market windows, pause menu items, dungeon map) are deliberately **not** ported:
+they existed to undo v1's stretch-to-fill layer, which scaled every sprite 2x
+horizontally against 1.5x vertically. This mod centres a 4:3 canvas instead and
+fills wide art with `bars`/`expand`, so those offsets would move art that is
+already in the right place.
+
 
 To discover keys and rects, run once with `[Widescreen] LogLayout=800` (and
 `LogFrom=600` to skip the title) and copy the `batch:` lines from the log. A
@@ -636,6 +664,7 @@ more before the sheet itself would need to grow (not supported yet).
 | `[Display] CaptureTrigger` | file path polled every few frames; when it exists the current frame is written and the file deleted (hot capture, used by `-Record`) |
 | `[Widescreen] LogLayout` | log this many distinct flush batches (`0` = off) |
 | `[Widescreen] LogFrom` | skip batches before this present index |
+| `[Widescreen] EnableMidHooks` | hook the title/event full-screen quads (`1` = on) |
 | `[Display] MenuBar` | `alt` (hide, show while Alt held), `hide`, `show` |
 | `[Display] TestRecreateAt` | rebuild the offscreen at this present index (`0` = off) |
 | `[Display] TestResetAt` | force a device `Reset` at this present index (`0` = off); blocked while the game's pause/echo RTs are alive, so expect failure mid-screen |

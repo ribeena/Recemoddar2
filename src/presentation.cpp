@@ -381,8 +381,8 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
                                    u0, v0, u1, v1);
     if (rule.name[0] == 'c' && path.empty() && drawsGameRt) {
         rule = BatchRule{};
-        rule.anchor = L"fill";
-        rule.name = "fill";
+        rule.anchor = L"game";
+        rule.name = "game";
         rule.x0 = bx0;
         rule.x1 = bx1;
     }
@@ -415,6 +415,20 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
         fillScale = static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
         shift = -rule.x0 * fillScale;
+    } else if (rule.name[0] == 'g' && rule.x1 > rule.x0 && by1 > by0) {
+        // game: a batch that samples one of the game's own render targets (the
+        // pause/echo pass). Those surfaces already hold a full render-sized
+        // image, so the drawn quad must land exactly on the frame: map its own
+        // bounds onto the screen on both axes, whatever space it was submitted
+        // in.
+        const float rsx =
+            static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
+        const float rsy =
+            static_cast<float>(g_plan.renderH) / (by1 - by0);
+        fillScale = rsx;
+        shift = -rule.x0 * rsx;
+        scaleY = rsy;
+        offsetY = -by0 * rsy;
     } else if (rule.name[0] == 'e') {
         // expand: this batch alone is a backdrop, shown at its native shape
         // with the screen's height. The rest of the 2D layer keeps retail's
@@ -1660,6 +1674,19 @@ void OnSetFvf(DWORD fvf) {
 }
 
 bool Active() { return g_active; }
+
+LayerView CurrentLayer() {
+    LayerView v;
+    v.sx = g_layer.sx;
+    v.sy = g_layer.sy;
+    v.offX = g_layer.offX;
+    v.offY = g_layer.offY;
+    v.width = g_layer.width;
+    return v;
+}
+
+int RenderWidth() { return g_renderW; }
+int RenderHeight() { return g_plan.renderH; }
 
 void NoteGameRtTexture(void* texture) {
     if (texture) g_gameRtTextures.insert(texture);

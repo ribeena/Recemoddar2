@@ -51,6 +51,7 @@ param(
     [int]$HudLogLayout = 0,
     [int]$HudLogFrom = 0,
     [string]$HudRules = "",
+    [int]$MidHooks = 0,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
     [double]$Strength = 1.0,
@@ -213,6 +214,7 @@ TestResetAt=$TestResetAt
 [Widescreen]
 LogLayout=$HudLogLayout
 LogFrom=$HudLogFrom
+EnableMidHooks=$MidHooks
 
 [HUD]
 $HudRules
