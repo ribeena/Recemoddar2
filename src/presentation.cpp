@@ -392,7 +392,8 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     // art. The `bars` rule itself must still match, or the frame would toggle
     // between native-shape and 4:3 layout every other frame. (`expand` only
     // moves its own batch, so ordinary rules still apply on those frames.)
-    if ((g_layerFrame || g_layerFrameNext) && rule.name[0] != 'b') {
+    if ((g_layerFrame || g_layerFrameNext) && rule.name[0] != 'b' &&
+        rule.name[0] != 'g') {
         rule = BatchRule{};
     }
 
@@ -415,20 +416,17 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
         fillScale = static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
         shift = -rule.x0 * fillScale;
-    } else if (rule.name[0] == 'g' && rule.x1 > rule.x0 && by1 > by0) {
+    } else if (rule.name[0] == 'g') {
         // game: a batch that samples one of the game's own render targets (the
-        // pause/echo pass). Those surfaces already hold a full render-sized
-        // image, so the drawn quad must land exactly on the frame: map its own
-        // bounds onto the screen on both axes, whatever space it was submitted
-        // in.
-        const float rsx =
-            static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
-        const float rsy =
-            static_cast<float>(g_plan.renderH) / (by1 - by0);
-        fillScale = rsx;
-        shift = -rule.x0 * rsx;
-        scaleY = rsy;
-        offsetY = -by0 * rsy;
+        // pause/echo pass). Those surfaces hold a full render-sized image, and
+        // the pass may submit extra off-screen quads in the same batch, so the
+        // batch's own bounds are not a reliable frame. The game's notion of
+        // "full screen" is the 640x480 design canvas: map that onto the frame so
+        // the echo covers it whatever else the batch contains.
+        fillScale = static_cast<float>(g_renderW) / 640.0f;
+        shift = 0.0f;
+        scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
+        offsetY = 0.0f;
     } else if (rule.name[0] == 'e') {
         // expand: this batch alone is a backdrop, shown at its native shape
         // with the screen's height. The rest of the 2D layer keeps retail's

@@ -179,11 +179,13 @@ to anchor them safely.
 - **Rules are evaluated per batch**, not per quad, so text runs and rotated
   sprites are never split. They are first-match-wins in file order.
 - A batch that draws one of the game's own **render targets** (the dungeon
-  pause/echo pass) has no asset path, so it is matched automatically: its drawn
-  quad is mapped onto the whole frame on both axes. That is what makes the echo
-  backdrop cover a 16:9 window instead of the centred 4:3 slice. The first few
-  such batches are logged as `echo:` lines (LogLevel 1) so the geometry is
-  visible if a screen still looks off.
+  pause/echo pass) has no asset path, so it is matched automatically: the
+  640×480 design canvas is mapped onto the whole frame on both axes (the pass
+  can submit extra off-screen quads in the same batch, so the batch's own bounds
+  are not a reliable frame). That is what makes the echo backdrop cover a 16:9
+  window instead of the centred 4:3 slice. The first few such batches are logged
+  as `echo:` lines (LogLevel 1) so the geometry is visible if a screen still
+  looks off.
 
 The sample rules ship active, so `Aspect=wide` anchors the shop HUD without
 extra configuration.
