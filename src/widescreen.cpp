@@ -140,6 +140,7 @@ void AdjustEquipmentInfo(midhook::Context& ctx) {
 void AdjustPauseChar(midhook::Context& ctx) {
     float* w = reinterpret_cast<float*>(ctx.ebp - 0x1C);
     float* h = reinterpret_cast<float*>(ctx.ebp - 0x18);
+    if (!present::Wide()) return;
     const float renderW = static_cast<float>(present::RenderWidth());
     const float renderH = static_cast<float>(present::RenderHeight());
     if (renderW <= 0.0f || renderH <= 0.0f) return;
@@ -163,6 +164,7 @@ void AdjustPauseChar(midhook::Context& ctx) {
 // (designX * renderW/640). The window is then fully past the right edge and
 // slides in, as it did in v1.
 void AdjustFusion(midhook::Context& ctx) {
+    if (!present::Wide()) return;
     float* x = reinterpret_cast<float*>(ctx.ebp - 0x4C);
     const present::LayerView layer = present::CurrentLayer();
     const float renderW = static_cast<float>(present::RenderWidth());

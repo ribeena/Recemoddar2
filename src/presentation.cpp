@@ -1911,6 +1911,7 @@ LayerView CurrentLayer() {
 
 int RenderWidth() { return g_renderW; }
 int RenderHeight() { return g_plan.renderH; }
+bool Wide() { return g_wide; }
 
 void NoteGameRtTexture(void* texture) {
     if (texture) g_gameRtTextures.insert(texture);

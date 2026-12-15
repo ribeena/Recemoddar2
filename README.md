@@ -128,8 +128,6 @@ the engine's own layout constants:
 ; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
 worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
-dungeonmap.tga        = expand 0.625      ; guild board map: art is the left
-                                          ; 62.5% of a 1024x512 atlas
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left 12 mode 6,8  ; day clock + pix counter
@@ -200,15 +198,13 @@ item-window text.
   screen whose backdrop should fill the frame while its UI stays put (the guild
   room, event/market backdrops).
 - `expand <u>[,<v>]` names the share of the sheet that actually holds the
-  artwork. Retail packs some screens into a wider atlas: the guild board map is
-  640×480 art in the left 62.5% of a 1024×512 sheet, and the game samples the
-  whole sheet, so a plain `expand` stretches the empty half into the frame and
-  pushes the paper off to the left. `0.625` (or `0.625,0.9375` for a sheet whose
-  art also stops short vertically) samples just the art and sizes the batch by
-  its real shape, centred. The number is a **fraction**, not a pixel size, so it
-  selects the same artwork whether the mod ships the retail sheet or an exact
-  2x/4x copy of it. Use plain `expand` when the replacement is already cropped
-  tightly to the art.
+  artwork, for a **flat** backdrop packed into a corner of a bigger atlas. Name
+  the fraction rather than a pixel size (`0.625`, or `0.625,0.9375` when the art
+  also stops short vertically) so it selects the same artwork whether the mod
+  ships the retail sheet or an exact 2x/4x copy of it. Do not use it on a rotated
+  quad like the guild board map: its labels and frame are separate batches laid
+  out in 640×480 space, so enlarging the paper detaches it from them and pushes
+  its left tip off-screen. That map keeps the normal centred 4:3 composition.
 - `path <substring>[,<substring>]` on an `@rect` key restricts the rect to those
   sheets. Shared layouts put unrelated screens in the same design band (the pause
   money/level cluster and the shop clock share the top-left rect), and a rect

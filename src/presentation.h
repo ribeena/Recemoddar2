@@ -58,6 +58,11 @@ LayerView CurrentLayer();
 int RenderWidth();
 int RenderHeight();
 
+// True while the wide layer is installed (aspect = wide and the retail exe
+// was recognised). Layout hooks must check this, not the frame aspect: a 16:9
+// window presenting a 4:3 image is still 4:3 play.
+bool Wide();
+
 // Register a texture the game created as its own render target (e.g. the
 // dungeon pause/echo surfaces).  These are tracked so the 2D batcher can
 // auto-apply `fill` to them.
