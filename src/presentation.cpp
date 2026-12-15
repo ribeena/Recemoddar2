@@ -376,15 +376,18 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         fillScale = static_cast<float>(g_renderW) / (rule.x1 - rule.x0);
         shift = -rule.x0 * fillScale;
     } else if (rule.name[0] == 'e') {
-        // expand: this batch alone is a backdrop atlas whose art continues
-        // past the 4:3 window the game samples. Show all of it at the
-        // screen's height; the rest of the 2D layer keeps retail's 4:3
-        // mapping so characters and windows are not stretched with it.
+        // expand: this batch alone is a backdrop, shown at its native shape
+        // with the screen's height. The rest of the 2D layer keeps retail's
+        // 4:3 mapping, so characters, windows and panels are neither moved
+        // nor stretched with it - that is what distinguishes it from `bars`.
+        // A replacement samples the whole image; a retail atlas keeps the
+        // sub-rectangle the game asked for, so white padding never appears.
         int texW = 0, texH = 0;
+        const bool replaced = tex::IsReplacementTexture(texture);
         if (tex::TextureSize(texture, texW, texH) && texW > 0 && texH > 0) {
             const float uSpan = u1 - u0;
             const float vSpan = v1 - v0;
-            if (uSpan > 0.0f && vSpan > 0.0f) {
+            if (replaced && uSpan > 0.0f && vSpan > 0.0f) {
                 for (size_t i = 0; i < count; ++i) {
                     float* v = verts + i * stride;
                     v[uIdx] = (v[uIdx] - u0) / uSpan;
@@ -395,8 +398,10 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
                 u1 = 1.0f;
                 v1 = 1.0f;
             }
-            const float width =
-                static_cast<float>(g_plan.renderH) * texW / texH;
+            const float aspect = replaced
+                ? static_cast<float>(texW) / texH
+                : (uSpan * texW) / (vSpan * texH);
+            const float width = static_cast<float>(g_plan.renderH) * aspect;
             scaleX = width / 640.0f;
             scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
             shift = (static_cast<float>(g_plan.renderW) - width) * 0.5f;

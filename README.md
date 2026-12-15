@@ -123,7 +123,7 @@ the engine's own layout constants:
 ; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand | <design units>
 ; either key may carry a width floor: ... w<design units>
 worldmap_             = bars              ; town map, all time-of-day atlases
-boukenguild_bg        = bars              ; adventurer guild / selection screens
+boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left              ; day clock + pix counter
@@ -169,11 +169,13 @@ to anchor them safely.
   the art. A HUD batch can be submitted before the background one, so the
   decision is carried into the next frame; a steady screen settles after one
   frame.
-- `expand` is like `bars` but applies to **that batch only** and always samples
-  the whole texture. Use it for retail atlases whose art continues past the 4:3
-  window the game samples (event/market backdrops): the backdrop is shown at
-  the screen's height and cropped at the sides, while characters and windows
-  keep retail's 4:3 layout on top.
+- `expand` is like `bars` but applies to **that batch only**: the backdrop is
+  shown at its native shape with the screen's height, and the rest of the layer
+  keeps retail's 4:3 layout, so characters and panels on top are neither moved
+  nor stretched. A replacement samples the whole image; a retail atlas keeps the
+  sub-rectangle the game asked for, so white padding never appears. Use it for a
+  screen whose backdrop should fill the frame while its UI stays put (the guild
+  room, event/market backdrops).
 - **Rules are evaluated per batch**, not per quad, so text runs and rotated
   sprites are never split. They are first-match-wins in file order.
 
