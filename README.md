@@ -583,9 +583,9 @@ keys:
 # record a route by hand (keep the window focused; quit when done)
 powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
   -Record tests\replays\shop.txt -Seconds 300
-# replay it and screenshot frame 1200
+# replay it with the shipped [HUD] rules and screenshot frame 1200
 powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
-  -CaptureFrame 1200 -Replay tests\replays\shop.txt
+  -HudIni Recemoddar2\recemoddar2.ini -CaptureFrame 1200 -Replay tests\replays\shop.txt
 ```
 
 Recording only captures what the *driver* reports, which is the raw keyboard of
@@ -596,6 +596,21 @@ while recording: the harness sees the key in the edge log, drops a
 `capture.now` trigger, and the proxy writes `recemoddar2_capture_hot<N>.bmp` for
 the frame on screen. That is the reliable way to grab an exact screen without
 replaying to it.
+
+For a one-off tour, double-click **`tests\record_play.bat`**. It asks for a
+recording name and a one-line description, then runs the harness above with the
+shipped `[HUD]` rules (`-HudIni Recemoddar2\recemoddar2.ini`), records until you
+close the game window, and writes:
+
+- `tests\replays\<name>.txt` — the replay, and `<name>.md` — the description
+  plus the exact command that replays it;
+- `tests\captures\<name>\` — every F10 frame, the log, and the effective ini.
+
+The test install lives in `D:\Modding\Recettear\v2record` and is rebuilt from
+the retail folder's own save each time, so a recording always starts from the
+same progress and never touches the hand-testing copy (`v2test`). The folder
+name must contain `record`; the wrapper refuses anything else because the
+harness wipes its destination.
 
 Multi-screen sweeps use a frame list: `-CaptureFrames "8300,8400,..."` writes
 `recemoddar2_capture_<frame>.bmp` for each present index. Each capture also dumps

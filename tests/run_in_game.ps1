@@ -56,6 +56,10 @@ param(
     [int]$HudLogLayout = 0,
     [int]$HudLogFrom = 0,
     [string]$HudRules = "",
+    # Read the [HUD] section from an existing ini (the shipped recemoddar2.ini)
+    # instead of retyping rules on the command line. Inline `;` comments are
+    # stripped; an explicit -HudRules wins.
+    [string]$HudIni = "",
     [int]$MidHooks = 0,
     [int]$PostProcess = 0,
     [string]$Effect = "grayscale",
@@ -199,6 +203,26 @@ if ($useInjector) {
     # human can walk to any screen once and the harness can replay it exactly.
     if ($Record) { $env:DINPUT8INJ_RECORD = $Record } else { Remove-Item Env:DINPUT8INJ_RECORD -ErrorAction SilentlyContinue }
     if ($Replay) { $env:DINPUT8INJ_REPLAY = $Replay } else { Remove-Item Env:DINPUT8INJ_REPLAY -ErrorAction SilentlyContinue }
+}
+
+# Take the [HUD] rules from the shipped ini when asked, so a recording or a
+# replay shows exactly what a normal run shows without a second copy of them.
+if (-not $HudRules -and $HudIni) {
+    if (-not (Test-Path $HudIni)) { throw "HUD ini not found: $HudIni" }
+    $section = ""
+    $hud = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in Get-Content -LiteralPath $HudIni) {
+        if ($raw -match '^\s*\[(.+)\]\s*$') { $section = $Matches[1]; continue }
+        if ($section -ine 'HUD') { continue }
+        $line = $raw
+        $cut = $line.IndexOf(';')
+        if ($cut -ge 0) { $line = $line.Substring(0, $cut) }
+        $line = $line.Trim()
+        if ($line) { $hud.Add($line) }
+    }
+    if ($hud.Count -eq 0) { throw "No [HUD] rules in $HudIni" }
+    $HudRules = ($hud -join "`r`n")
+    Write-Host "HUD rules from $HudIni ($($hud.Count) rules)."
 }
 
 $ini = @"
