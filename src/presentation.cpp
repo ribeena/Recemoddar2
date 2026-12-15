@@ -1723,6 +1723,19 @@ void BeforeSetViewport(DWORD* frame) {
     frame[2] = reinterpret_cast<DWORD>(&g_renderVp);
 }
 
+// Wide mode: the game clears its 4:3 canvas to its own colour (a bright cyan on
+// shop/event screens). That canvas is centred on the wide frame, so the colour
+// would show as pillarboxes around retail art such as the market backdrop.
+// Paint BarsColor instead, so whatever the art does not cover is the configured
+// letterbox colour. Only a target clear is touched; the depth/stencil values and
+// clears of the game's own render targets (pause/echo) keep what they had.
+void BeforeClear(DWORD* frame) {
+    if (!g_active || !g_wide || !frame) return;
+    if (!g_ownRtBound) return;
+    if ((frame[4] & d3d8::kClearTarget) == 0) return;
+    frame[5] = Cfg().display.barsColor;
+}
+
 // Wide mode: rewrite a 2D vertex batch before the driver sees it. Called from
 // the DrawPrimitiveUP device hook, which covers Flush2D and the direct rotated
 // sprite submissions (clock wheel/hand) alike.

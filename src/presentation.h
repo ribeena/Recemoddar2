@@ -33,6 +33,7 @@ void BeforeFrame(void* device);
 void BeforeSetRenderTarget(DWORD* frame);
 void BeforeCopyRects(DWORD* frame);
 void BeforeSetViewport(DWORD* frame);
+void BeforeClear(DWORD* frame);
 void BeforeDraw(int slot);
 
 // SetVertexShader also carries the fixed-function FVF; used to tell 2D from 3D.

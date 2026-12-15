@@ -169,6 +169,10 @@ item-window text.
   across `renderW`, keeping the vertical scale. Art authored at 16:9 (a mod's
   replacement background, event bars) fills the frame instead of leaving the
   game's clear colour in the side bars.
+- In wide mode the game's own frame clear is repainted with `BarsColor`, so a
+  screen that only covers the centred 4:3 canvas (the market backdrop, for
+  example) gets black sides rather than the engine's bright clear colour. Clears
+  of the game's own render targets (pause/echo) are left alone.
 - `bars` gives the **whole frame** the backdrop's own shape: height stays the
   screen height, width follows the texture, and `BarsColor` fills whatever is
   left. A replacement image shows all of itself at its native aspect (a 16:9

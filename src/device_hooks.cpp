@@ -219,6 +219,7 @@ void Dispatch(int slot, DWORD* frame) {
         return;
 
     case 36:
+        present::BeforeClear(frame);
         LogAt(2, "Clear count=%u flags=0x%08X colour=0x%08X",
               frame[2], frame[4], frame[5]);
         return;
