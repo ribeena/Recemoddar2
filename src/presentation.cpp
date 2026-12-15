@@ -320,6 +320,24 @@ void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
           u0, v0, u1, v1, shift);
 }
 
+// Diagnostic for the pause/echo pass: log the first few distinct quads that
+// sample one of the game's own render-target textures, so the geometry of the
+// echo is visible in the log without a full layout dump.
+void LogGameRtBatch(void* texture, int count, const float* raw, float bx0,
+                    float by0, float bx1, float by1, float u0, float v0,
+                    float u1, float v1) {
+    static std::set<std::string> seen;
+    if (seen.size() >= 24) return;
+    char key[256];
+    std::snprintf(key, sizeof(key), "%p|%.0f|%.0f|%.0f|%.0f", texture, raw[0],
+                  raw[1], raw[2], raw[3]);
+    if (!seen.insert(key).second) return;
+    LogAt(1, "echo: tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f design=%.1f,%.1f.."
+             "%.1f,%.1f uv=%.3f,%.3f..%.3f,%.3f",
+          texture, count, raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1,
+          u0, v0, u1, v1);
+}
+
 void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     const size_t stride = strideBytes / sizeof(float);
     // The 2D batches carry D3DFVF_XYZRHW | DIFFUSE | SPECULAR | TEX1 (0x1C4):
@@ -357,8 +375,11 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     // dungeon pause/echo effect samples its own surfaces) with no asset
     // path.  There is no [HUD] key to match, so stretch it to full width
     // so the echo captures the whole frame instead of the 4:3 slice.
-    if (rule.name[0] == 'c' && path.empty() &&
-        g_gameRtTextures.find(texture) != g_gameRtTextures.end()) {
+    const bool drawsGameRt =
+        g_gameRtTextures.find(texture) != g_gameRtTextures.end();
+    if (drawsGameRt) LogGameRtBatch(texture, count, raw, bx0, by0, bx1, by1,
+                                   u0, v0, u1, v1);
+    if (rule.name[0] == 'c' && path.empty() && drawsGameRt) {
         rule = BatchRule{};
         rule.anchor = L"fill";
         rule.name = "fill";
