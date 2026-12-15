@@ -205,6 +205,13 @@ title-screen background (and its fade copy) and the event/cutscene fade
 rectangle. Those are hooked at their call sites (`0x49c6fb`, `0x49c763`,
 `0x46d7da`, `0x46ce66`) and rewritten so the quad covers the window.
 
+The title backdrop also needs its **UVs** rewritten, not just its rectangle. The
+game samples a 640x480 window (`v` 360..840) of a taller texture; widening that
+to a 16:9 quad without touching the UVs stretches the painting 1.33x
+horizontally. The hook crops the sampled band instead (640x360, centred), so one
+texel stays one texel and the art keeps its proportions. At `Aspect=normal` the
+crop is a no-op, so 4:3 stays pixel-identical to retail.
+
 The hook mechanism (`mid_hook.cpp`) hooks `call rel32` sites only: it saves every
 GP register and the flags, runs the handler with `ebp`/`esp`, restores, then
 re-emits the call against the same absolute target. No length disassembler is
@@ -212,14 +219,25 @@ needed because every supported site is a single 5-byte call, and any other
 instruction is refused at install time with a log line.
 
 The layout hooks the v1 mod installed (guild portrait and price parchment,
-market windows, pause menu items, dungeon map) are deliberately **not** ported:
-they existed to undo v1's stretch-to-fill layer, which scaled every sprite 2x
-horizontally against 1.5x vertically. This mod centres a 4:3 canvas instead and
-fills wide art with `bars`/`expand`, so those offsets would move art that is
-already in the right place.
+market windows, pause menu items/title/calendar, start logo and copyright,
+button-3 prompt) are deliberately **not** ported: they existed to undo v1's
+stretch-to-fill layer, which scaled every sprite 2x horizontally against 1.5x
+vertically. This mod centres a 4:3 canvas instead and fills wide art with
+`bars`/`expand`, so those offsets would move art that is already in the right
+place.
 
-The two exceptions are the **adventurer-list overflow rows** (`0x45cef1` and
-`0x45d175`). That code is not stretch compensation: the game draws more rows than
+Two v1 hooks are not stretch compensation and are worth revisiting if a screen
+looks wrong:
+
+- the **dungeon floor-map window** (`0x45d617`), which v1 widened from the
+  retail 640 to 750 design units and re-placed. Nothing is ported yet, so the
+  map keeps its retail size; widening it means hanging the art into the side
+  bars, so it is a composition decision, not a fix.
+- the **price parchment** on the dungeon status screen (`0x45cf6b`), which v1
+  enlarged to show more of the background art behind the price.
+
+The two exceptions that are ported are the **adventurer-list overflow rows**
+(`0x45cef1` and `0x45d175`). That code is not stretch compensation: the game draws more rows than
 the parchment can show, and the extra one is visible just past the bottom edge
 on the guild's Adventurer Selection screen. The hook only hides the rows that
 would be off the panel (row ≥ 472 in the row backplate, y > 440 for the item

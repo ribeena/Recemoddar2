@@ -59,13 +59,35 @@ void LogCoverOnce(const char* name, float x, float y, float w, float h,
 }
 
 // Title-screen background (0x0049c6fb) and its fade copy (0x0049c763).
+//
+// The backdrop art is a 640x480 window (u 0..640, v 360.0..840.0) in a taller
+// texture. Widening the quad to a 16:9 frame while keeping that window samples
+// 640x480 texels into 853x480 design units, i.e. stretches the painting 1.33x
+// horizontally. Crop the sampled band instead, centred, so one texel stays one
+// texel and the art keeps its shape (v1 did the same thing, top-aligned).
 void AdjustStartBG(midhook::Context& ctx) {
     float* x = reinterpret_cast<float*>(ctx.ebp - 0x3C);
     float* y = reinterpret_cast<float*>(ctx.ebp - 0x38);
     float* w = reinterpret_cast<float*>(ctx.ebp - 0x34);
     float* h = reinterpret_cast<float*>(ctx.ebp - 0x30);
+    float* u0 = reinterpret_cast<float*>(ctx.ebp - 0x2C);
+    float* v0 = reinterpret_cast<float*>(ctx.ebp - 0x28);
+    float* u1 = reinterpret_cast<float*>(ctx.ebp - 0x24);
+    float* v1 = reinterpret_cast<float*>(ctx.ebp - 0x20);
     const float ox = *x, oy = *y, ow = *w, oh = *h;
     FillScreen(x, y, w, h);
+
+    const float renderW = static_cast<float>(present::RenderWidth());
+    const float renderH = static_cast<float>(present::RenderHeight());
+    const float uSpan = *u1 - *u0;
+    const float vSpan = *v1 - *v0;
+    if (renderW > renderH + 0.5f && uSpan > 0.0f && vSpan > 0.0f) {
+        const float want = uSpan * renderH / renderW;
+        if (vSpan > want) {
+            *v0 += (vSpan - want) * 0.5f;
+            *v1 = *v0 + want;
+        }
+    }
     LogCoverOnce("StartBG", ox, oy, ow, oh, *x, *y, *w, *h);
 }
 
