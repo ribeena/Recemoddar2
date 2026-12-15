@@ -489,6 +489,19 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         rule = BatchRule{};
     }
 
+    // Wide mode reveals the space the 4:3 canvas used to clip. The game parks
+    // things it does not want on screen just outside that canvas: inactive
+    // shop/fusion tab panels to the right, the off-screen half of a two-column
+    // list to the left, a scrolled-out row below. Retail hid them at the canvas
+    // edge, but our layer maps the canvas to the middle of a wider frame, so
+    // they would surface in the pillarbox. A batch wholly outside the 640x480
+    // design canvas was never meant to be visible: drop it, unless a [HUD]
+    // rule explicitly names it.
+    if (g_wide && rule.name[0] == 'c' &&
+        (bx0 >= 639.5f || bx1 <= 0.5f || by0 >= 479.5f || by1 <= 0.5f)) {
+        return;
+    }
+
     float shift = g_layer.offX;
     float spreadMove = 0.0f;
     float scaleX = g_layer.sx;

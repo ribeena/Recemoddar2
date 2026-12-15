@@ -441,6 +441,28 @@ $recordSeen = $false
 $trigger = Join-Path $Dest "capture.now"
 Remove-Item -LiteralPath $trigger -ErrorAction SilentlyContinue
 $recordLines = 0
+
+# Replay: the injector's clock starts when it first polls the device, not when
+# the process starts, so wait for its "replay started" line and honour the
+# recorded F10 edges on that same timeline. A replay then produces the same hot
+# captures and layout dumps the recording did, with no frame guessing.
+$replayMarks = @()
+if ($Replay) {
+    if (-not (Test-Path $Replay)) { throw "Replay not found: $Replay" }
+    foreach ($line in Get-Content -LiteralPath $Replay) {
+        $p = "$line".Trim() -split '\s+'
+        if ($p.Count -ge 3 -and $p[1] -eq '44' -and $p[2] -eq '1') {
+            $replayMarks += [int]$p[0]
+        }
+    }
+    $replayMarks = @($replayMarks | Sort-Object)
+    if ($replayMarks.Count -gt 0) {
+        Write-Host ("Replay markers: {0} recorded F10 capture(s) at {1} ms." -f
+                    $replayMarks.Count, ($replayMarks -join ', '))
+    }
+}
+$replayT0 = $null
+$replayMarkIdx = 0
 $escAt = $null
 $escLeftAt = $null
 $escCaptureDone = $false
@@ -448,7 +470,7 @@ while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 250
     if ($proc.HasExited) { break }
 
-    if ($AutoConfirm -or $Record -or $Focus) {
+    if ($AutoConfirm -or $Record -or $Focus -or $Replay) {
         $proc.Refresh()
         if (-not $activated -and $proc.MainWindowHandle -ne [IntPtr]::Zero -and
             ((Get-Date) - $start).TotalSeconds -ge 4) {
@@ -457,18 +479,20 @@ while ((Get-Date) -lt $deadline) {
                 $proc.MainWindowHandle, $ok, ([Rec2.Input]::GetForegroundWindow() -eq $proc.MainWindowHandle))
             $activated = $true
         }
-        if ($Record -and $activated -and
+        if (($Record -or $Replay) -and $activated -and
             ((Get-Date) - $lastFocusCheck).TotalSeconds -ge 5) {
             # A recording is only useful if the game window actually has focus:
             # DirectInput reports the raw keyboard state only to the foreground
             # window, so a stray click on the terminal silently records nothing.
+            # A replay has the same problem: the game ignores menus while it is
+            # inactive even though the injector keeps advancing its clock.
             $lastFocusCheck = Get-Date
             $fg = [Rec2.Input]::GetForegroundWindow()
             if ($fg -ne $proc.MainWindowHandle) {
                 $ok = Force-Foreground $proc.MainWindowHandle
                 Write-Host ("Re-focus game window (foreground was {0}) ok={1}" -f $fg, $ok)
             }
-            if (-not $recordSeen -and (Test-Path $Record)) {
+            if ($Record -and -not $recordSeen -and (Test-Path $Record)) {
                 $edges = @(Get-Content -LiteralPath $Record -ErrorAction SilentlyContinue).Count
                 if ($edges -gt 1) {
                     $recordSeen = $true
@@ -496,6 +520,35 @@ while ((Get-Date) -lt $deadline) {
             Send-Key 0x5A   # Z = confirm
             $keyCount++
             $lastKey = Get-Date
+        }
+    }
+
+    # Replay markers live outside the record/focus block: a plain -Replay run
+    # sets none of those switches.
+    if ($replayMarks.Count -gt 0 -and $replayMarkIdx -lt $replayMarks.Count) {
+        if ($null -eq $replayT0 -and (Test-Path $inputLog)) {
+            $txt = Get-Content -LiteralPath $inputLog -Raw -ErrorAction SilentlyContinue
+            if ($txt -match 'replay started') {
+                $replayT0 = Get-Date
+                Write-Host "Replay clock started (injector's first poll)."
+            }
+        }
+        if ($null -ne $replayT0) {
+            $elapsed = ((Get-Date) - $replayT0).TotalMilliseconds
+            while ($replayMarkIdx -lt $replayMarks.Count -and
+                   $replayMarks[$replayMarkIdx] -le $elapsed) {
+                New-Item -ItemType File -Path $trigger -Force | Out-Null
+                Write-Host ("Marker: capturing at {0} ms (recorded F10)." -f
+                            $replayMarks[$replayMarkIdx])
+                $replayMarkIdx++
+            }
+        }
+        if ($null -ne $replayT0 -and $replayMarkIdx -ge $replayMarks.Count -and
+            ((Get-Date) - $replayT0).TotalMilliseconds -gt
+            ($replayMarks[$replayMarks.Count - 1] + 6000)) {
+            Write-Host "All replay markers captured; stopping the game."
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            $sawFrames = $true
         }
     }
 
