@@ -141,12 +141,11 @@ after the anchor. A rule without a scope applies on every screen; a scoped rule
 is skipped elsewhere, so a shop-only anchor can share a rect with the pause HUD
 without moving it.
 
-The shop's bottom-left level bar / bottom-right gold display have no default
-rule: they are individual glyphs, and an open item window draws "Purchase
-Price" / "Number possessed" from the same font in the same 640×480 band, so a
-`@rect` rule would tear those labels apart. A key that also bounds x (e.g.
-`@-8,420,200,480`) keeps the rule on the narrow left cluster and clears the
-item-window text.
+The shop's bottom-left level bar has a default `@rect` rule bounded in x. The
+bottom-right gold display has none: it shares its band with the item window's
+"Purchase Price" / "Number possessed" labels, and a loose rect would tear them
+apart. Bounding x keeps the rule on the narrow left cluster and clears that
+text.
 
 - The town map is spelled `worldmap_nomal.bmp` (one `a`) in the retail data.
   Override files have to mirror that stem exactly (`mods/bmp/worldmap_nomal.png`);
@@ -160,9 +159,10 @@ item-window text.
   (`bmp\item_win.tga`), so rects are the practical key for it.
 - **`w<number>`** on either key rejects batches narrower than that many design
   units. It separates a full-width letterbox bar from a small sprite that
-  happens to sit in the same strip, and it keeps a text line crossing a HUD
-  rect out of the move (the shipped level/XP rule uses `w20`, while single
-  glyphs are about 10 units wide). (`>=` is not usable: the ini parser splits
+  happens to sit in the same strip, and it keeps small art crossing a HUD
+  rect out of the move (the shipped level/XP rule uses `w40`, while single
+  glyphs are about 10 units wide and the adventurer-select list icons 32).
+  (`>=` is not usable: the ini parser splits
   key and value at the first `=`.)
 - `left` / `right` pull a batch to the real screen edge. For a path key that is
   the batch's own edge; for an `@rect` key the **rect's** edge is aligned, so

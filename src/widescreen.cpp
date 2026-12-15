@@ -165,8 +165,13 @@ void AdjustPauseChar(midhook::Context& ctx) {
 // slides in, as it did in v1.
 void AdjustFusion(midhook::Context& ctx) {
     if (!present::Wide()) return;
-    float* x = reinterpret_cast<float*>(ctx.ebp - 0x4C);
     const present::LayerView layer = present::CurrentLayer();
+    // A 16:9 window can still present this screen as a 4:3 image (the fusion
+    // room has no wide backdrop). Its panels are already laid out for the
+    // centred canvas, so converting x again would drag the window and its text
+    // off the left edge. Only a full-width layer has room to spread into.
+    if (layer.offX > 0.5f) return;
+    float* x = reinterpret_cast<float*>(ctx.ebp - 0x4C);
     const float renderW = static_cast<float>(present::RenderWidth());
     if (layer.sx <= 0.0f || renderW <= 0.0f) return;
     *x = (*x * (renderW / 640.0f) - layer.offX) / layer.sx;
