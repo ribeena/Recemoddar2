@@ -177,6 +177,7 @@ void LoadConfig(HMODULE self) {
     HudConfig& hud = g_cfg.hud;
     hud.logLayout = readInt(L"Widescreen", L"LogLayout", 0);
     hud.logFrom = readInt(L"Widescreen", L"LogFrom", 0);
+    hud.enableMidHooks = readInt(L"Widescreen", L"EnableMidHooks", 0) != 0;
 
     std::vector<wchar_t> section(32768, L'\0');
     const DWORD sectionLen = GetPrivateProfileSectionW(

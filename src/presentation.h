@@ -42,5 +42,10 @@ void OnDrawPrimitiveUP(DWORD* frame);
 
 bool Active();
 
+// Register a texture the game created as its own render target (e.g. the
+// dungeon pause/echo surfaces).  These are tracked so the 2D batcher can
+// auto-apply `fill` to them.
+void NoteGameRtTexture(void* texture);
+
 } // namespace present
 } // namespace rec2

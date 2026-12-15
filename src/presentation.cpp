@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cfloat>
 #include <string>
+#include <set>
 
 namespace rec2 {
 namespace present {
@@ -93,6 +94,11 @@ void* g_offDepth = nullptr;   // matching depth-stencil
 // its own surfaces for the dungeon pause/echo effect; while one of those is
 // bound its viewports must not be rewritten to the offscreen size.
 bool g_ownRtBound = false;
+
+// Set of game-owned render-target textures (the dungeon pause/echo surfaces).
+// When a 2D batch draws one of these with no asset path, we auto-apply `fill`
+// so the echo captures the full screen instead of the 4:3 slice.
+std::set<void*> g_gameRtTextures;
 
 // ps_1_1 grayscale with a blend factor:
 //   tex t0
@@ -346,6 +352,19 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     void* texture = tex::BoundTexture();
     const std::string path = NormalisePath(tex::TexturePath(texture));
     BatchRule rule = MatchBatch(path, bx0, by0, bx1, by1);
+
+    // Auto-fill: a 2D batch that draws a game render-target texture (the
+    // dungeon pause/echo effect samples its own surfaces) with no asset
+    // path.  There is no [HUD] key to match, so stretch it to full width
+    // so the echo captures the whole frame instead of the 4:3 slice.
+    if (rule.name[0] == 'c' && path.empty() &&
+        g_gameRtTextures.find(texture) != g_gameRtTextures.end()) {
+        rule = BatchRule{};
+        rule.anchor = L"fill";
+        rule.name = "fill";
+        rule.x0 = bx0;
+        rule.x1 = bx1;
+    }
     // On a `bars` frame the layer map places the whole 2D canvas by the
     // backdrop's shape. Anchor rules are expressed in screen space, so keep
     // them off such frames or markers and HUD pieces would drift out of the
@@ -1620,6 +1639,10 @@ void OnSetFvf(DWORD fvf) {
 }
 
 bool Active() { return g_active; }
+
+void NoteGameRtTexture(void* texture) {
+    if (texture) g_gameRtTextures.insert(texture);
+}
 
 } // namespace present
 } // namespace rec2

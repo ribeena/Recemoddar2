@@ -178,6 +178,11 @@ struct HudConfig {
     int logFrom = 0;
 
     std::vector<HudRule> rules;  // file order; first match wins
+
+    // Enable mid-function hooks that reposition screen elements (guild
+    // panels, market windows, pause menus, start screen, events, fusion).
+    // Defaults off while the trampoline is being hardened.
+    bool enableMidHooks = false;
 };
 
 struct SpritesConfig {    // Draw character-sprite frames from an atlas pair (overrides/chr/chrNN.png

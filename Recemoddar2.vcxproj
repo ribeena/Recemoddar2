@@ -86,6 +86,7 @@
     <ClCompile Include="src\device_hooks.cpp" />
     <ClCompile Include="src\dllmain.cpp" />
     <ClCompile Include="src\log.cpp" />
+    <ClCompile Include="src\mid_hook.cpp" />
     <ClCompile Include="src\model_loader.cpp" />
     <ClCompile Include="src\model_patch.cpp" />
     <ClCompile Include="src\presentation.cpp" />
@@ -93,6 +94,7 @@
     <ClCompile Include="src\runtime_patch.cpp" />
     <ClCompile Include="src\sprite_patch.cpp" />
     <ClCompile Include="src\texture_patch.cpp" />
+    <ClCompile Include="src\widescreen.cpp" />
   </ItemGroup>
 
   <ItemGroup>
@@ -102,6 +104,7 @@
     <ClInclude Include="src\device_hooks.h" />
     <ClInclude Include="src\json_min.h" />
     <ClInclude Include="src\log.h" />
+    <ClInclude Include="src\mid_hook.h" />
     <ClInclude Include="src\model_loader.h" />
     <ClInclude Include="src\model_patch.h" />
     <ClInclude Include="src\presentation.h" />
@@ -109,6 +112,7 @@
     <ClInclude Include="src\runtime_patch.h" />
     <ClInclude Include="src\sprite_patch.h" />
     <ClInclude Include="src\texture_patch.h" />
+    <ClInclude Include="src\widescreen.h" />
   </ItemGroup>
 
   <ItemGroup>

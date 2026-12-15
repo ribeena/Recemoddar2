@@ -155,6 +155,9 @@ static HRESULT WINAPI Hook_CreateTexture(void* self, UINT width, UINT height,
                                            format, pool, outTexture);
     if (SUCCEEDED(hr) && outTexture && *outTexture) {
         LogAt(2, "CreateTexture -> %p", *outTexture);
+        if (gameRenderTarget && present::Active()) {
+            present::NoteGameRtTexture(*outTexture);
+        }
     }
     return hr;
 }
