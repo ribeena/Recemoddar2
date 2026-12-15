@@ -68,6 +68,7 @@ enum Slot : int {
     kSlotCreateIndexBuffer      = 24,
     kSlotCreateRenderTarget     = 25,
     kSlotCreateDepthStencil     = 26,
+    kSlotCopyRects              = 28,
     kSlotUpdateTexture          = 29,
     kSlotSetRenderTarget        = 31,
     kSlotGetRenderTarget        = 32,

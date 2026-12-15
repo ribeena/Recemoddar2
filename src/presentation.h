@@ -31,6 +31,7 @@ void OnResetDone(void* device);
 void BeforePresent(void* device);
 void BeforeFrame(void* device);
 void BeforeSetRenderTarget(DWORD* frame);
+void BeforeCopyRects(DWORD* frame);
 void BeforeSetViewport(DWORD* frame);
 void BeforeDraw(int slot);
 

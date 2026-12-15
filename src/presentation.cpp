@@ -325,17 +325,34 @@ void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
 // echo is visible in the log without a full layout dump.
 void LogGameRtBatch(void* texture, int count, const float* raw, float bx0,
                     float by0, float bx1, float by1, float u0, float v0,
-                    float u1, float v1) {
+                    float u1, float v1, bool onScreen) {
     static std::set<std::string> seen;
     if (seen.size() >= 24) return;
     char key[256];
     std::snprintf(key, sizeof(key), "%p|%.0f|%.0f|%.0f|%.0f", texture, raw[0],
                   raw[1], raw[2], raw[3]);
     if (!seen.insert(key).second) return;
-    LogAt(1, "echo: tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f design=%.1f,%.1f.."
-             "%.1f,%.1f uv=%.3f,%.3f..%.3f,%.3f",
-          texture, count, raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1,
-          u0, v0, u1, v1);
+    int texW = 0, texH = 0;
+    tex::TextureSize(texture, texW, texH);
+    LogAt(1, "echo: tex=%p %dx%d n=%d raw=%.0f,%.0f..%.0f,%.0f design=%.1f,%.1f.."
+             "%.1f,%.1f uv=%.3f,%.3f..%.3f,%.3f %s",
+          texture, texW, texH, count, raw[0], raw[1], raw[2], raw[3], bx0, by0,
+          bx1, by1, u0, v0, u1, v1, onScreen ? "screen" : "offscreen");
+}
+
+// One-shot dump of a multi-quad echo batch, so the grid's own u/v columns are
+// visible: the union above cannot show how each quad samples the render target.
+void DumpEchoVerts(const float* verts, size_t count, size_t stride,
+                   size_t uIdx, size_t vIdx) {
+    static bool done = false;
+    if (done || count < 13 || count > 400) return;
+    done = true;
+    LogAt(1, "echo: dumping %u vertices", static_cast<unsigned>(count));
+    for (size_t i = 0; i < count; ++i) {
+        const float* v = verts + i * stride;
+        LogAt(1, "echo: v%u x=%.1f y=%.1f u=%.4f v=%.4f",
+              static_cast<unsigned>(i), v[0], v[1], v[uIdx], v[vIdx]);
+    }
 }
 
 void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
@@ -377,8 +394,19 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     // so the echo captures the whole frame instead of the 4:3 slice.
     const bool drawsGameRt =
         g_gameRtTextures.find(texture) != g_gameRtTextures.end();
-    if (drawsGameRt) LogGameRtBatch(texture, count, raw, bx0, by0, bx1, by1,
-                                   u0, v0, u1, v1);
+    if (drawsGameRt) {
+        LogGameRtBatch(texture, count, raw, bx0, by0, bx1, by1,
+                       u0, v0, u1, v1, g_ownRtBound);
+        if (count > 12) DumpEchoVerts(verts, count, stride, uIdx, vIdx);
+    }
+
+    // A 2D batch drawn into one of the game's own render-target surfaces (the
+    // pause/echo passes) is an intermediate image, not the frame. Those passes
+    // run in the game's own coordinates and are sampled later by the composite
+    // that does reach the screen, so moving them here corrupts the effect: the
+    // echo ends up scaled twice, shifted off-centre and clipped.
+    if (!g_ownRtBound) return;
+
     if (rule.name[0] == 'c' && path.empty() && drawsGameRt) {
         rule = BatchRule{};
         rule.anchor = L"game";
@@ -1564,6 +1592,25 @@ void BeforeSetRenderTarget(DWORD* frame) {
     g_ownRtBound = true;
     auto setVp = Dev<SetViewportFn>(d3d8::kSlotSetViewport);
     setVp(g_device, &g_renderVp);
+}
+
+void BeforeCopyRects(DWORD* frame) {
+    if (!g_active || !frame) return;
+    void* src = reinterpret_cast<void*>(frame[2]);
+    void* dst = reinterpret_cast<void*>(frame[5]);
+    void* back = AcquireBackBuffer(g_device);
+    const bool srcBack = back && src == back;
+    const bool dstBack = back && dst == back;
+    ReleaseObj(back);
+    // Dedupe by the surface pair: the echo pass repeats the same copies every
+    // frame while the menu is open.
+    static std::set<std::string> seen;
+    char key[96];
+    std::snprintf(key, sizeof(key), "%p|%p", src, dst);
+    if (!seen.insert(key).second || seen.size() > 16) return;
+    LogAt(1, "CopyRects src=%p%s dst=%p%s rects=%u",
+          src, srcBack ? " (back)" : "", dst, dstBack ? " (back)" : "",
+          frame[4]);
 }
 
 void BeforeSetViewport(DWORD* frame) {

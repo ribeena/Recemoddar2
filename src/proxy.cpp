@@ -65,7 +65,7 @@ static bool g_deviceHooked = false;
 static bool g_d3dHooked = false;
 
 static const int kDeviceSlots[] = {
-    3, 15, 23, 24, 25, 26, 29, 31, 34, 35, 36, 37, 40, 42, 44, 46,
+    3, 15, 23, 24, 25, 26, 28, 29, 31, 34, 35, 36, 37, 40, 42, 44, 46,
     50, 61, 63, 70, 71, 72, 76, 83, 85
 };
 

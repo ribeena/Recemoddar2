@@ -87,6 +87,29 @@ void AdjustEventFade(midhook::Context& ctx) {
     LogCoverOnce("EventFade", ox, oy, ow, oh, *x, *y, *w, *h);
 }
 
+// Adventurer list in the guild: the game draws one more row than the list can
+// show, and that row sits past the bottom of the design canvas. This hook is
+// model-independent (it only hides the overflow row); the v1 stretch
+// compensation around it is not reproduced.
+//
+// 0x0045cef1: the row backplate. `local_8` is the row's atlas v; a row at or
+// past 472 is the overflow one, so push its sample out of the sheet.
+void AdjustEquipmentBack(midhook::Context& ctx) {
+    const short* row = reinterpret_cast<const short*>(ctx.ebp - 0x4);
+    float* v = reinterpret_cast<float*>(ctx.ebp - 0x24);
+    if (*row < static_cast<short>(472)) return;
+    *v += 500.0f;
+}
+
+// 0x0045d175: the row's item name, passed as the (x, y) arguments of the
+// helper call. y > 440 is the overflow row; the design canvas ends at 480, so
+// +500 puts it well below the screen.
+void AdjustEquipmentInfo(midhook::Context& ctx) {
+    float* y = reinterpret_cast<float*>(ctx.esp + 4);
+    if (*y <= 440.0f) return;
+    *y += 500.0f;
+}
+
 struct HookEntry {
     uintptr_t va;
     midhook::Fn handler;
@@ -98,6 +121,8 @@ const HookEntry kHooks[] = {
     { 0x0049c763, AdjustStartBGFade, "StartBGFade" },
     { 0x0046d7da, AdjustEventFade,   "EventFade1" },
     { 0x0046ce66, AdjustEventFade,   "EventFade2" },
+    { 0x0045cef1, AdjustEquipmentBack, "EquipmentBack" },
+    { 0x0045d175, AdjustEquipmentInfo, "EquipmentInfo" },
 };
 
 int g_installed = 0;

@@ -183,9 +183,16 @@ to anchor them safely.
   640×480 design canvas is mapped onto the whole frame on both axes (the pass
   can submit extra off-screen quads in the same batch, so the batch's own bounds
   are not a reliable frame). That is what makes the echo backdrop cover a 16:9
-  window instead of the centred 4:3 slice. The first few such batches are logged
-  as `echo:` lines (LogLevel 1) so the geometry is visible if a screen still
-  looks off.
+  window instead of the centred 4:3 slice.
+- A 2D batch drawn **into** one of those surfaces is an intermediate image, not
+  the frame: the echo build-up, blur and snapshot passes run in the game's own
+  coordinates and are sampled later by the composite that does reach the screen.
+  Those batches are left untouched. Moving them is what made the echo appear
+  displaced toward the top-left with the right and bottom empty: the snapshot
+  itself was being re-laid-out, so the final composite sampled a cropped scene.
+  The first few render-target batches are logged as `echo:` lines (LogLevel 1,
+  tagged `screen` or `offscreen`) and the first multi-quad grid is dumped vertex
+  by vertex, so the geometry is visible if a screen still looks off.
 
 The sample rules ship active, so `Aspect=wide` anchors the shop HUD without
 extra configuration.
@@ -210,6 +217,14 @@ they existed to undo v1's stretch-to-fill layer, which scaled every sprite 2x
 horizontally against 1.5x vertically. This mod centres a 4:3 canvas instead and
 fills wide art with `bars`/`expand`, so those offsets would move art that is
 already in the right place.
+
+The two exceptions are the **adventurer-list overflow rows** (`0x45cef1` and
+`0x45d175`). That code is not stretch compensation: the game draws more rows than
+the parchment can show, and the extra one is visible just past the bottom edge
+on the guild's Adventurer Selection screen. The hook only hides the rows that
+would be off the panel (row ≥ 472 in the row backplate, y > 440 for the item
+name) by pushing them 500 design units down; the spacing of the visible rows is
+left alone.
 
 
 To discover keys and rects, run once with `[Widescreen] LogLayout=800` (and

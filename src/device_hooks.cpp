@@ -200,6 +200,10 @@ void Dispatch(int slot, DWORD* frame) {
               reinterpret_cast<void*>(frame[2]), reinterpret_cast<void*>(frame[3]));
         return;
 
+    case 28:
+        present::BeforeCopyRects(frame);
+        return;
+
     case 31:
         present::BeforeSetRenderTarget(frame);
         LogAt(2, "SetRenderTarget target=%p",
