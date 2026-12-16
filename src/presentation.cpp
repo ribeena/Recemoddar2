@@ -304,16 +304,34 @@ struct BatchRule {
 // counts are per-glyph text batches with no asset path, so a rect anchor that
 // moves a cell leaves its icon and label behind; the backdrop moves with the
 // pause rule and would leave the page off its own art. Every [HUD] rule is
-// therefore skipped on that page, which keeps the whole page at retail's 4:3
-// composition.
+// therefore skipped while that page is shown, which keeps the whole page at
+// retail's 4:3 composition.
+//
+// The kind on its own is only the *highlighted* tab while the tab strip is up.
+// The overlay draws the sub-panel only while the page's slide-in counter
+// `[0x74B2880]` is non-zero (test at 0x4829C2), and the counter stays 0 until
+// the tab is confirmed (`0x480879` starts the dwell, `0x480841` bumps the
+// counter). Requiring it keeps the ordinary pause composition wide while the
+// encyclopedia book is merely selected, and switches the rules off only once
+// the page actually opens - including its slide-in and slide-out.
 bool OnPauseItemGrid() {
     if (!patch::KnownRetail()) return false;
     if ((*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u) != 9) {
         return false;
     }
+    const int counter = *reinterpret_cast<volatile int*>(0x74B2880u);
     const unsigned page = *reinterpret_cast<volatile unsigned*>(0x74B2878u);
-    if (page > 8) return false;   // never a real page index
-    return *reinterpret_cast<volatile unsigned*>(0x74B2844u + page * 4) == 6;
+    const unsigned kind = page <= 8
+        ? *reinterpret_cast<volatile unsigned*>(0x74B2844u + page * 4)
+        : 99u;
+    const bool grid = counter > 0 && kind == 6;
+    static int last = -1;
+    if (static_cast<int>(grid) != last) {
+        last = grid ? 1 : 0;
+        LogAt(1, "pause: page=%u kind=%u counter=%d -> item grid %s", page, kind,
+              counter, grid ? "open, rules off" : "closed, rules on");
+    }
+    return grid;
 }
 
 // First matching [HUD] line for a batch, using its design-space bounds. Rules

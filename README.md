@@ -228,12 +228,14 @@ text.
   alone would also catch an element of a *different* sheet that belongs to that
   other screen.
 - The pause **item-grid page** (the Encyclopedia, `0x49F8B8`) ignores `[HUD]`
-  rules entirely: its cells are drawn from the pause sheet, but the icon, item
-  name and count over each cell are per-glyph text batches with no asset path, so
-  anchoring a cell moves it away from its own label. The page keeps the retail
-  4:3 composition and every piece stays centred together, backdrop included. The
-  page is identified from the pause overlay's own page-kind table, so nothing is
-  guessed from geometry.
+  rules entirely while it is open: its cells are drawn from the pause sheet, but
+  the icon, item name and count over each cell are per-glyph text batches with no
+  asset path, so anchoring a cell moves it away from its own label. The page keeps
+  the retail 4:3 composition and every piece stays centred together, backdrop
+  included. Merely highlighting the book in the tab strip does not count, so the
+  ordinary pause composition stays wide until the page is actually opened. The
+  page is identified from the pause overlay's own page-kind table and its
+  slide-in counter, so nothing is guessed from geometry.
 - `spread <factor>` moves a batch away from the frame centre by `factor-1` times
   its own distance, without changing its size. It spends the wide screen's extra
   room on the *gaps* between things: market/haggle characters and windows end up
