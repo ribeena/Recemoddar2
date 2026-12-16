@@ -1,0 +1,13 @@
+# Build output
+bin/
+obj/
+*.log
+*.pdb
+*.ilk
+*.exp
+
+# Test harness artifacts
+tests/*.exe
+tests/*.obj
+tests/recemoddar2.ini
+tests/captures/

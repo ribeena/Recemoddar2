@@ -5,7 +5,7 @@ stack. It ships as **`d3d8.dll`**, sits beside `recettear.exe`, loads the real
 system `d3d8.dll` by full path, and patches the live `IDirect3D8` /
 `IDirect3DDevice8` vtables in place.
 
-See [`../ROADMAP.md`](../ROADMAP.md) for the full plan. This folder covers Phase 1
+See [`ROADMAP.md`](ROADMAP.md) for the full plan. This project covers Phase 1
 (**proxy + telemetry**), Phase 2 (**presentation**: window/resolution control, a
 4:3 offscreen render target with letterbox/pillarbox, filtering overrides, a
 post-process pixel shader), Phase 3 (**texture pipeline**: device-layer
@@ -613,7 +613,7 @@ powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
   -Record tests\replays\shop.txt -Seconds 300
 # replay it with the shipped [HUD] rules and screenshot frame 1200
 powershell -ExecutionPolicy Bypass -File tests\run_in_game.ps1 -Mode windowed `
-  -HudIni Recemoddar2\recemoddar2.ini -CaptureFrame 1200 -Replay tests\replays\shop.txt
+  -HudIni recemoddar2.ini -CaptureFrame 1200 -Replay tests\replays\shop.txt
 ```
 
 Recording only captures what the *driver* reports, which is the raw keyboard of
@@ -627,7 +627,7 @@ replaying to it.
 
 For a one-off tour, double-click **`tests\record_play.bat`**. It asks for a
 recording name and a one-line description, then runs the harness above with the
-shipped `[HUD]` rules (`-HudIni Recemoddar2\recemoddar2.ini`), records until you
+shipped `[HUD]` rules (`-HudIni recemoddar2.ini`), records until you
 close the game window, and writes:
 
 - `tests\replays\<name>.txt` — the replay, and `<name>.md` — the description
