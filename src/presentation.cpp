@@ -651,8 +651,17 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
                 u1 = wantU;
                 v1 = wantV;
             }
-            const float aspect = wantU * texW / (wantV * texH);
-            const float width = static_cast<float>(g_plan.renderH) * aspect;
+            // A replacement's own shape decides the width. A retail sheet is
+            // presented by the game as the batch's design rect, so use that
+            // shape instead: the retail art keeps the squeeze the game applies
+            // and any overlay drawn in design space stays on it.
+            float drawAspect = wantU * texW / (wantV * texH);
+            if (!replaced) {
+                const float dw = bx1 - bx0;
+                const float dh = by1 - by0;
+                if (dw > 1.0f && dh > 1.0f) drawAspect = dw / dh;
+            }
+            const float width = static_cast<float>(g_plan.renderH) * drawAspect;
             scaleX = width / 640.0f;
             scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
             shift = (static_cast<float>(g_plan.renderW) - width) * 0.5f;

@@ -126,7 +126,7 @@ the engine's own layout constants:
 ; either key may carry a width floor: ... w<design units>
 ; an @rect key may add a sheet filter: ... path <substring>[,<substring>]
 ; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
-worldmap_             = bars              ; town map, all time-of-day atlases
+worldmap_             = expand            ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
@@ -184,26 +184,29 @@ text.
   backdrop alone is fitted to that canvas: a full-image replacement is cropped
   to the largest centred 4:3 region and shown at its native aspect, while a
   retail atlas (or an exact 2x/4x enlargement) keeps the sub-rectangle the game
-  sampled, so white padding never appears. Use it for retail 4:3 screens whose
-  other elements are positioned in the same design space (town map). On a `bars`
-  frame the other placement rules are ignored, and `left` / `right` are measured
-  from the canvas's own edge, so a HUD inset (the day/time clock's 12 units)
-  stays inside the pillarbox. A HUD batch can be submitted before the background
-  one, so the decision is carried into the next frame; a steady screen settles
-  after one frame.
+  sampled, so white padding never appears. Use it when you want the retail 4:3
+  crop of a wide sheet - a plain 4:3 painting, or a sheet whose extra side is
+  padding rather than art. On a `bars` frame the other placement rules are
+  ignored, and `left` / `right` are measured from the canvas's own edge, so a
+  HUD inset (the day/time clock's 12 units) stays inside the pillarbox. A HUD
+  batch can be submitted before the background one, so the decision is carried
+  into the next frame; a steady screen settles after one frame.
 - `expand` is like `bars` but applies to **that batch only**: the backdrop is
-  shown at its native shape with the screen's height, and the rest of the layer
+  shown with the screen's height at its own shape, and the rest of the layer
   keeps retail's 4:3 layout, so characters and panels on top are neither moved
   nor stretched. A replacement always samples the whole image: the mod kits ship
   2x redraws that continue past the window the retail sheet was sampled through
   (a 2:1 painting against a 4:3 sample), and keeping that window is what used to
-  pillarbox them. Only the retail texture itself keeps the sampled window, so an
-  unmodded install never shows the sheet's unused side. Use it for a screen whose
-  backdrop should fill the frame while its UI stays put (the guild room,
-  event/market backdrops). When an `expand`ed backdrop is narrower than the frame
-  (4:3 art on a wide screen), it is that art's edge that a `left` / `right` HUD
-  rule insets from - the backdrop is the screen's 2D canvas, so the day/time
-  clock stays inside the pillarbox instead of landing on the black bar.
+  pillarbox them. A retail texture (or an exact 2x/4x copy) is presented by the
+  game as the batch's design rect, so it keeps the sampled window *and* that
+  rect's shape - an unmodded install therefore looks exactly like retail, and an
+  overlay drawn in design space (the town map's markers) stays on the art. Use
+  it for a screen whose backdrop should fill the frame while its UI stays put
+  (the town map, the guild room, event/market backdrops). When an `expand`ed
+  backdrop is narrower than the frame (4:3 art on a wide screen), it is that
+  art's edge that a `left` / `right` HUD rule insets from - the backdrop is the
+  screen's 2D canvas, so the day/time clock stays inside the pillarbox instead
+  of landing on the black bar.
 - `expand <u>[,<v>]` names the share of the sheet that actually holds the
   artwork, for a **flat** backdrop packed into a corner of a bigger atlas. Name
   the fraction rather than a pixel size (`0.625`, or `0.625,0.9375` when the art

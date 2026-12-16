@@ -268,13 +268,15 @@ bool LoadAtlasPixels(int slot) {
     if (g_pixelsLoaded[slot]) return !g_atlasPixels[slot].rgba.empty();
     g_pixelsLoaded[slot] = true;
 
-    wchar_t png[64];
-    std::swprintf(png, 64, L"%ls\\overrides\\chr\\chr%02d.png",
+    // MAX_PATH: the exe directory is long enough that a 64-wchar buffer
+    // truncated the path and the sheet was "not found".
+    wchar_t png[MAX_PATH];
+    std::swprintf(png, MAX_PATH, L"%ls\\overrides\\chr\\chr%02d.png",
                   ExeDir().c_str(), slot);
     int w = 0, h = 0;
     std::vector<uint8_t> rgba;
     if (!tex::DecodeImageFile(png, w, h, rgba)) {
-        std::swprintf(png, 64, L"%ls\\mods\\bmp\\chr\\chr%02d.png",
+        std::swprintf(png, MAX_PATH, L"%ls\\mods\\bmp\\chr\\chr%02d.png",
                       ExeDir().c_str(), slot);
         if (!tex::DecodeImageFile(png, w, h, rgba)) return false;
     }

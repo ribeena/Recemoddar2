@@ -242,8 +242,11 @@ const Atlas* AtlasForSlot(int slot) {
 
     std::string text;
     for (const Candidate& c : candidates) {
-        wchar_t buf[64];
-        std::swprintf(buf, 64, L"%ls%ls", c.prefix.c_str(), c.sub);
+        // MAX_PATH, not a short fixed buffer: the exe directory is part of this
+        // and a deep mod folder (Documents\...\original) overruns 64 wchars,
+        // which truncated the path and silently found no manifest.
+        wchar_t buf[MAX_PATH];
+        std::swprintf(buf, MAX_PATH, L"%ls%ls", c.prefix.c_str(), c.sub);
         std::wstring path(buf);
         // Patch in the slot number.
         const size_t pct = path.find(L"%02d");

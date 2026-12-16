@@ -190,9 +190,18 @@ void LoadConfig(HMODULE self) {
          sectionLen > 0 && entry && *entry; entry += std::wcslen(entry) + 1) {
         const wchar_t* equals = std::wcschr(entry, L'=');
         if (!equals) continue;
-        std::wstring key = Trim(std::wstring(entry,
-                                             static_cast<size_t>(equals - entry)));
-        std::wstring value = ToLower(Trim(std::wstring(equals + 1)));
+        // The profile API returns the line verbatim: an inline `; comment` after
+        // an anchor (`worldmap_ = expand ; town map`) would otherwise become
+        // part of the value, fail to match, and drop the whole rule. Strip it
+        // before looking at the key or the value.
+        std::wstring line(entry);
+        if (const size_t semi = line.find(L';'); semi != std::wstring::npos) {
+            line.erase(semi);
+        }
+        const size_t split = line.find(L'=');
+        if (split == std::wstring::npos) continue;
+        std::wstring key = Trim(line.substr(0, split));
+        std::wstring value = ToLower(Trim(line.substr(split + 1)));
         if (key.empty() || value.empty()) continue;
 
         HudRule rule;
