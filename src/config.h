@@ -157,7 +157,12 @@ struct ModelsConfig {
 //                  beyond it (retail 4:3 screens with in-design markers)
 //   expand       = like bars, but only for this batch and always sampling the
 //                  whole texture (retail atlases whose art continues past the
-//                  4:3 window the game samples)
+//                  4:3 window the game samples). The sides the art does not
+//                  cover keep whatever is behind it (the 3D scene or another
+//                  backdrop), so the art can sit on a background
+//   expand-pillar = the same, but the uncovered sides are painted BarsColor
+//                  (when nothing is behind the art and the bars should be
+//                  black)
 struct HudRule {
     // Path form: lower-case asset-path substring (ANSI). Empty for rect rules.
     std::string match;
@@ -180,7 +185,7 @@ struct HudRule {
     float minW = 0.0f;
 
     // Anchor for this batch (or rect cluster):
-    //   left/right/centre/fill/bars/expand/spread/widen/offset
+    //   left/right/centre/fill/bars/expand/expand-pillar/spread/widen/offset
     // `spread N` pushes the batch away from the screen centre by N-1 times its
     // own distance, keeping its size; `widen N` rescales it to N design units
     // wide, centred. Both read `offset`.
@@ -199,6 +204,11 @@ struct HudRule {
     // enlargement of it. 1,1 (the default) means "no crop".
     float cropU = 1.0f;
     float cropV = 1.0f;
+
+    // `expand-pillar` rather than `expand`: paint BarsColor in the sides the
+    // artwork does not cover. `expand` leaves them as they are, so a backdrop
+    // drawn underneath the art (or the 3D scene) shows through.
+    bool maskPillars = false;
 };
 
 // Widescreen HUD pass: per-batch anchoring of the 2D layer.

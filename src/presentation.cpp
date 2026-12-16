@@ -222,6 +222,9 @@ float g_backdropX0Next = 0.0f;
 float g_backdropX1Next = 0.0f;
 bool g_backdropFrame = false;
 bool g_backdropFrameNext = false;
+// `expand-pillar` asked for BarsColor in the uncovered sides this frame.
+bool g_backdropMask = false;
+bool g_backdropMaskNext = false;
 
 // 2D vertices reach the driver through DrawPrimitiveUP (slot 72), either from
 // the engine's Flush2D (0x405354) or from direct submissions such as the
@@ -290,6 +293,7 @@ struct BatchRule {
     float rx1 = 0.0f;
     float cropU = 1.0f;   // expand: artwork's share of the sheet (see config.h)
     float cropV = 1.0f;
+    bool maskPillars = false;   // expand-pillar: paint BarsColor in the sides
     const char* name = "centre";
 };
 
@@ -336,6 +340,7 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         out.x1 = bx1;
         out.cropU = rule.cropU;
         out.cropV = rule.cropV;
+        out.maskPillars = rule.maskPillars;
         if (rule.anchor == L"left") {
             out.name = "left";
         } else if (rule.anchor == L"right") {
@@ -345,7 +350,7 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         } else if (rule.anchor == L"bars") {
             out.name = "bars";
         } else if (rule.anchor == L"expand") {
-            out.name = "expand";
+            out.name = rule.maskPillars ? "expand-pillar" : "expand";
         } else if (rule.anchor == L"spread") {
             out.name = "spread";
         } else if (rule.anchor == L"widen") {
@@ -385,7 +390,7 @@ void LogBatch(const BatchRule& rule, const std::string& path, void* texture,
     g_logSeen.emplace_back(key);
     if (!dumping) --g_logLayoutLeft;
 
-    LogAt(1, "batch: %-6s %-30s tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f "
+    LogAt(1, "batch: %-13s %-30s tex=%p n=%d raw=%.0f,%.0f..%.0f,%.0f "
              "design=%.1f,%.1f..%.1f,%.1f uv=%.3f,%.3f..%.3f,%.3f (%+.0f px)",
           rule.name, path.empty() ? "(no path)" : path.c_str(), texture, count,
           raw[0], raw[1], raw[2], raw[3], bx0, by0, bx1, by1,
@@ -427,14 +432,17 @@ void DumpEchoVerts(const float* verts, size_t count, size_t stride,
     }
 }
 
-// A pillarboxed 2D backdrop (`expand`, or a 4:3 art over a wide frame) does not
-// cover the whole render target, and the 3D scene behind it does: event
-// characters and the guild room are drawn *after* their 2D backdrop, so they
-// can stand in what should be the black bar. The bars are normally the frame
-// clear colour, so they sit under every draw. Repaint them here - on the
-// offscreen, after the whole frame is composed and before it is copied - so no
-// later draw can put anything back into them. Nothing legitimate lives there:
-// HUD rules inset from the backdrop's edge, not the physical edge.
+// A `bars` backdrop is pillarboxed inside retail's 4:3 canvas, and an
+// `expand-pillar` one at its own shape, so neither covers the whole render
+// target while the 3D scene behind them does: event characters and the guild
+// room are drawn *after* their 2D backdrop, so they can stand in what should
+// be the black bar. The bars are normally the frame clear colour, so they sit
+// under every draw. Repaint them here - on the offscreen, after the whole frame
+// is composed and before it is copied - so no later draw can put anything back
+// into them. Nothing legitimate lives there: HUD rules inset from the
+// backdrop's edge, not the physical edge. A plain `expand` deliberately skips
+// this, so a backdrop (or the 3D scene) behind the art still shows at its
+// sides.
 void MaskPillarboxSides(float backdropX0, float backdropX1) {
     if (!g_wide || !g_device) return;
     const float renderW = static_cast<float>(g_plan.renderW);
@@ -674,6 +682,7 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
                 g_backdropX0Next = shift;
                 g_backdropX1Next = shift + width;
                 g_backdropFrameNext = true;
+                g_backdropMaskNext = rule.maskPillars;
             }
         }
     } else if (rule.name[0] == 'w' && rule.offset > 1.0f &&
@@ -802,6 +811,8 @@ void ApplyWidescreen(const Plan& p) {
     g_layerFrameNext = false;
     g_backdropFrame = false;
     g_backdropFrameNext = false;
+    g_backdropMask = false;
+    g_backdropMaskNext = false;
     g_backdropX0 = g_backdropX1 = 0.0f;
     g_backdropX0Next = g_backdropX1Next = 0.0f;
 
@@ -1298,20 +1309,25 @@ void Blit(void* device, void* back) {
     // sides there, before the copy, so the 3D layer that ran after the 2D
     // backdrop cannot leave characters in the bars. This frame's span wins; the
     // previous frame's is the fallback for the first frame of a slow fade.
+    // `expand` (no pillars) records the span for `left`/`right` insets but does
+    // not ask for the mask.
     if (g_wide && g_offSurf) {
         float bx0 = 0.0f;
         float bx1 = 0.0f;
         bool haveSpan = false;
+        bool mask = false;
         if (g_backdropFrameNext) {
             bx0 = g_backdropX0Next;
             bx1 = g_backdropX1Next;
+            mask = g_backdropMaskNext;
             haveSpan = true;
         } else if (g_backdropFrame) {
             bx0 = g_backdropX0;
             bx1 = g_backdropX1;
+            mask = g_backdropMask;
             haveSpan = true;
         }
-        if (haveSpan) {
+        if (haveSpan && mask) {
             BindOffscreen(device);
             MaskPillarboxSides(bx0, bx1);
         }
@@ -1826,9 +1842,11 @@ void BeforePresent(void* device) {
     if (g_backdropFrameNext) {
         g_backdropX0 = g_backdropX0Next;
         g_backdropX1 = g_backdropX1Next;
+        g_backdropMask = g_backdropMaskNext;
         g_backdropFrame = true;
     } else {
         g_backdropFrame = false;
+        g_backdropMask = false;
     }
     g_backdropFrameNext = false;
 

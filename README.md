@@ -120,14 +120,16 @@ the engine's own layout constants:
 ```ini
 [HUD]
 ; <asset path substring>   = left | right | centre | fill | bars | expand |
-;                           spread <factor> | widen <units> | <design units>
+;                           expand-pillar | spread <factor> | widen <units> |
+;                           <design units>
 ; @x0,y0,x1,y1             = left | right | centre | fill | bars | expand |
-;                           spread <factor> | widen <units> | <design units>
+;                           expand-pillar | spread <factor> | widen <units> |
+;                           <design units>
 ; either key may carry a width floor: ... w<design units>
 ; an @rect key may add a sheet filter: ... path <substring>[,<substring>]
 ; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
-worldmap_             = expand            ; town map, all time-of-day atlases
-boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
+worldmap_             = expand-pillar     ; town map, all time-of-day atlases
+boukenguild_bg        = expand-pillar     ; guild room: fill, leave the UI alone
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left 12 mode 1,6,8,11 ; day clock + pix counter
@@ -202,19 +204,23 @@ text.
   rect's shape - an unmodded install therefore looks exactly like retail, and an
   overlay drawn in design space (the town map's markers) stays on the art. Use
   it for a screen whose backdrop should fill the frame while its UI stays put
-  (the town map, the guild room, event/market backdrops). When an `expand`ed
+  (event/market backdrops). Whatever the art does not cover is left alone, so
+  another backdrop or the 3D scene behind it shows through. When an `expand`ed
   backdrop is narrower than the frame (4:3 art on a wide screen), it is that
   art's edge that a `left` / `right` HUD rule insets from - the backdrop is the
-  screen's 2D canvas, so the day/time clock stays inside the pillarbox instead
-  of landing on the black bar.
+  screen's 2D canvas, so the day/time clock stays on the art instead of
+  landing off it.
+- `expand-pillar` is `expand` with the uncovered sides painted `BarsColor`.
+  Use it when nothing should show behind the art and the bars should be black
+  (the town map, the guild room). It takes the same `<u>[,<v>]` crop.
 - `expand <u>[,<v>]` names the share of the sheet that actually holds the
   artwork, for a **flat** backdrop packed into a corner of a bigger atlas. Name
   the fraction rather than a pixel size (`0.625`, or `0.625,0.9375` when the art
   also stops short vertically) so it selects the same artwork whether the mod
-  ships the retail sheet or an exact 2x/4x copy of it. Do not use it on a rotated
-  quad like the guild board map: its labels and frame are separate batches laid
-  out in 640×480 space, so enlarging the paper detaches it from them and pushes
-  its left tip off-screen. That map keeps the normal centred 4:3 composition.
+  ships the retail sheet or an exact 2x/4x copy of it. The guild board map needs
+  it when its paper is redrawn larger than the retail window: the art sits on
+  another backdrop, so `expand 0.725` (no pillars) shows the whole map without
+  black sides.
 - `path <substring>[,<substring>]` on an `@rect` key restricts the rect to those
   sheets. Shared layouts put unrelated screens in the same design band (the pause
   money/level cluster and the shop clock share the top-left rect), and a rect

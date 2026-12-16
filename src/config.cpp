@@ -318,25 +318,39 @@ void LoadConfig(HMODULE self) {
             if (!end || end == from) continue;
             rule.anchor = isLeft ? L"left" : L"right";
             rule.offset = inset;
-        } else if (value.compare(0, 7, L"expand ") == 0) {
-            // `expand 0.625[,0.95]`: only that fraction of the sheet's width
-            // (and height) is artwork, as the guild map is on a 1024x512
+        } else if (value.compare(0, 6, L"expand") == 0 &&
+                   (value.size() == 6 || value[6] == L' ' ||
+                    value.compare(0, 13, L"expand-pillar") == 0)) {
+            // `expand [0.625[,0.95]]` shows this batch at the screen's height
+            // with the art's own width and leaves the rest of the frame as it
+            // is; `expand-pillar` is the same but paints BarsColor in the
+            // uncovered sides. The optional u[,v] crop names the fraction of
+            // the sheet that is artwork, as the guild map is on a 1024x512
             // atlas. Sample exactly that region, so the map shows whole and
             // centred whether the mod ships the retail sheet or a 2x copy.
-            const wchar_t* from = value.c_str() + 7;
-            wchar_t* end = nullptr;
-            const float u = std::wcstof(from, &end);
-            if (!end || end == from || u <= 0.0f || u > 1.0f) continue;
-            float v = 1.0f;
-            if (*end == L',') {
-                const wchar_t* fromV = end + 1;
-                wchar_t* endV = nullptr;
-                v = std::wcstof(fromV, &endV);
-                if (!endV || endV == fromV || v <= 0.0f || v > 1.0f) continue;
+            std::wstring args;
+            if (value.compare(0, 13, L"expand-pillar") == 0) {
+                rule.maskPillars = true;
+                args = Trim(value.substr(13));
+            } else {
+                args = Trim(value.substr(6));
+            }
+            if (!args.empty()) {
+                const wchar_t* from = args.c_str();
+                wchar_t* end = nullptr;
+                const float u = std::wcstof(from, &end);
+                if (!end || end == from || u <= 0.0f || u > 1.0f) continue;
+                float v = 1.0f;
+                if (*end == L',') {
+                    const wchar_t* fromV = end + 1;
+                    wchar_t* endV = nullptr;
+                    v = std::wcstof(fromV, &endV);
+                    if (!endV || endV == fromV || v <= 0.0f || v > 1.0f) continue;
+                }
+                rule.cropU = u;
+                rule.cropV = v;
             }
             rule.anchor = L"expand";
-            rule.cropU = u;
-            rule.cropV = v;
         } else if (value.compare(0, 7, L"spread ") == 0 ||
                    value.compare(0, 6, L"widen ") == 0) {
             // `spread 1.2`: push the batch away from the screen centre by 20%

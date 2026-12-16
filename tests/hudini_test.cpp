@@ -15,11 +15,12 @@ int main() {
     std::printf("rules=%zu (midHooks=%d)\n", hud.rules.size(),
                 hud.enableMidHooks ? 1 : 0);
     for (const rec2::HudRule& r : hud.rules) {
-        std::wprintf(L"  %ls%ls -> %ls %g  mode=0x%08x\n",
+        std::wprintf(L"  %ls%ls -> %ls %g crop=%g,%g pillar=%d mode=0x%08x\n",
                      r.byRect ? L"rect " : L"path ",
                      r.byRect ? L"" : std::wstring(r.match.begin(),
                                                    r.match.end()).c_str(),
-                     r.anchor.c_str(), r.offset, r.modes);
+                     r.anchor.c_str(), r.offset, r.cropU, r.cropV,
+                     r.maskPillars ? 1 : 0, r.modes);
     }
     return 0;
 }
