@@ -297,6 +297,23 @@ struct BatchRule {
     const char* name = "centre";
 };
 
+// The pause overlay (`0x4820BA`) draws a sub-panel chosen by the page's kind,
+// `[0x74B2844 + [0x74B2878]*4]` (see the dispatch at 0x4829C7): 0 status,
+// 1/2/3/5 other pause pages, 6 the item grid (`0x49F8B8`, the encyclopedia).
+// The grid is a retail-centred layout whose cells are art but whose labels and
+// counts are per-glyph text batches with no asset path, so a rect anchor that
+// moves a cell leaves its icon and label behind. Rect rules are therefore
+// skipped on that page; path rules (the backdrop art) still apply.
+bool OnPauseItemGrid() {
+    if (!patch::KnownRetail()) return false;
+    if ((*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u) != 9) {
+        return false;
+    }
+    const unsigned page = *reinterpret_cast<volatile unsigned*>(0x74B2878u);
+    if (page > 8) return false;   // never a real page index
+    return *reinterpret_cast<volatile unsigned*>(0x74B2844u + page * 4) == 6;
+}
+
 // First matching [HUD] line for a batch, using its design-space bounds. Rules
 // carrying a `mode` scope only match on those screens.
 BatchRule MatchBatch(const std::string& path, float bx0, float by0,
@@ -310,9 +327,19 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         ? (*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u)
         : 31u;
     const unsigned modeBit = 1u << mode;
+    const bool gridPage = OnPauseItemGrid();
+    if (gridPage) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LogAt(1, "presentation: pause item grid page; rect [HUD] rules "
+                     "skipped so cells, icons and labels stay together");
+        }
+    }
     for (const HudRule& rule : Cfg().hud.rules) {
         if (!(rule.modes & modeBit)) continue;
         if (rule.byRect) {
+            if (gridPage) continue;
             if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
                 continue;
             }
