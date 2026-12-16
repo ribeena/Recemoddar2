@@ -177,19 +177,20 @@ text.
   screen that only covers the centred 4:3 canvas (the market backdrop, for
   example) gets black sides rather than the engine's bright clear colour. Clears
   of the game's own render targets (pause/echo) are left alone.
-- `bars` gives the **whole frame** the backdrop's own shape: height stays the
-  screen height, width follows the texture, and `BarsColor` fills whatever is
-  left. A replacement image shows all of itself at its native aspect (a 16:9
-  town-map mod fills the frame); a retail atlas keeps the 4:3 window the game
-  samples, so white padding never appears. Use it for retail 4:3 art whose
-  other elements (map markers, window frames) are positioned in the same design
-  space and would drift if the art alone were stretched. On a `bars` frame the
-  other placement rules are ignored, and `left` / `right` are measured from the
-  art's own edge, so a HUD inset (the day/time clock's 12 units) stays inside
-  the backdrop whether it is a retail 4:3 atlas or a 16:9 replacement. A HUD
-  batch can be submitted before the background one, so the
-  decision is carried into the next frame; a steady screen settles after one
-  frame.
+- `bars` shows a full-screen UI backdrop **pillarboxed in the 4:3 canvas**: the
+  layer keeps retail's uniform mapping, so the HUD, map labels and markers
+  drawn over it are neither moved nor stretched. A wider texture must not widen
+  the layer (the town map's day clock and labels went wide before this). The
+  backdrop alone is fitted to that canvas: a full-image replacement is cropped
+  to the largest centred 4:3 region and shown at its native aspect, while a
+  retail atlas (or an exact 2x/4x enlargement) keeps the sub-rectangle the game
+  sampled, so white padding never appears. Use it for retail 4:3 screens whose
+  other elements are positioned in the same design space (town map). On a `bars`
+  frame the other placement rules are ignored, and `left` / `right` are measured
+  from the canvas's own edge, so a HUD inset (the day/time clock's 12 units)
+  stays inside the pillarbox. A HUD batch can be submitted before the background
+  one, so the decision is carried into the next frame; a steady screen settles
+  after one frame.
 - `expand` is like `bars` but applies to **that batch only**: the backdrop is
   shown at its native shape with the screen's height, and the rest of the layer
   keeps retail's 4:3 layout, so characters and panels on top are neither moved

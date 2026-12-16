@@ -599,48 +599,55 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         spreadMove = (screenCentre - static_cast<float>(g_renderW) * 0.5f) *
                      (rule.offset - 1.0f);
     } else if (rule.name[0] == 'b') {
-        // bars: native-aspect UI backdrop for screens whose sprites and
-        // markers are laid out in the same design space (town map, guild).
-        // The whole layer follows the backdrop's shape. A replacement covers
-        // it; a retail atlas keeps its sampled sub-rectangle so padding
-        // never appears.
+        // bars: a full-screen UI backdrop shown pillarboxed in retail's 4:3
+        // canvas. The 2D layer keeps the retail mapping (offX, uniform
+        // sx = sy), so the HUD, labels and markers drawn over the backdrop are
+        // neither moved nor stretched - a wider texture must not widen the
+        // layer (the town map's clock and labels would go wide). Instead the
+        // backdrop alone is fitted to that canvas: a full-image replacement is
+        // cropped to the largest centred 4:3 region so the art is shown at its
+        // native aspect, while a retail atlas (or an exact 2x/4x enlargement)
+        // keeps the sub-rectangle the game sampled, whose unused side would
+        // otherwise show.
         g_layerFrameNext = true;
-        // Start from the retail 4:3 mapping so a backdrop we cannot measure
-        // (no level desc) still pillarboxes instead of inheriting whatever the
-        // previous screen's shape was.
         g_layerNext = g_layerRetail;
         int texW = 0, texH = 0;
         const bool replaced = tex::IsReplacementTexture(texture);
-        if (tex::TextureSize(texture, texW, texH)) {
+        if (tex::TextureSize(texture, texW, texH) && texW > 0 && texH > 0) {
             const float uSpan = u1 - u0;
             const float vSpan = v1 - v0;
             const bool atlas = replaced && ReplacementKeepsAtlas(texture, texW, texH);
-            float wantU = 1.0f, wantV = 1.0f;
-            ResolveSampleSpan(rule.cropU, rule.cropV, replaced, atlas, uSpan,
-                              vSpan, wantU, wantV);
-            if (uSpan > 0.0f && vSpan > 0.0f &&
-                (wantU != uSpan || wantV != vSpan)) {
+            float newU0 = u0, newU1 = u1, newV0 = v0, newV1 = v1;
+            if (replaced && !atlas) {
+                // Full-image redraw: show the largest centred 4:3 region at
+                // its native aspect, cropped rather than squeezed into 4:3.
+                const float designAspect = 640.0f / 480.0f;
+                const float artAspect =
+                    static_cast<float>(texW) / static_cast<float>(texH);
+                if (artAspect > designAspect) {
+                    const float span = designAspect / artAspect;
+                    newU0 = (1.0f - span) * 0.5f;
+                    newU1 = newU0 + span;
+                    newV0 = 0.0f;
+                    newV1 = 1.0f;
+                } else {
+                    const float span = artAspect / designAspect;
+                    newV0 = (1.0f - span) * 0.5f;
+                    newV1 = newV0 + span;
+                    newU0 = 0.0f;
+                    newU1 = 1.0f;
+                }
+            }
+            if (uSpan > 0.0f && vSpan > 0.0f) {
                 for (size_t i = 0; i < count; ++i) {
                     float* v = verts + i * stride;
-                    v[uIdx] = (v[uIdx] - u0) / uSpan * wantU;
-                    v[vIdx] = (v[vIdx] - v0) / vSpan * wantV;
+                    v[uIdx] = newU0 + (v[uIdx] - u0) / uSpan * (newU1 - newU0);
+                    v[vIdx] = newV0 + (v[vIdx] - v0) / vSpan * (newV1 - newV0);
                 }
-                u0 = 0.0f;
-                v0 = 0.0f;
-                u1 = wantU;
-                v1 = wantV;
-            }
-            const float aspect = wantU * texW / (wantV * texH);
-            if (aspect > 0.0f) {
-                // Height is always the screen height; the texture's own shape
-                // decides the width and anything left over stays BarsColor.
-                const float width = static_cast<float>(g_plan.renderH) * aspect;
-                g_layerNext.sy = static_cast<float>(g_plan.renderH) / 480.0f;
-                g_layerNext.sx = width / 640.0f;
-                g_layerNext.width = width;
-                g_layerNext.offX =
-                    (static_cast<float>(g_plan.renderW) - width) * 0.5f;
-                g_layerNext.offY = 0.0f;
+                u0 = newU0;
+                v0 = newV0;
+                u1 = newU1;
+                v1 = newV1;
             }
         }
     }
