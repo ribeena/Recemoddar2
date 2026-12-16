@@ -194,14 +194,16 @@ text.
 - `expand` is like `bars` but applies to **that batch only**: the backdrop is
   shown at its native shape with the screen's height, and the rest of the layer
   keeps retail's 4:3 layout, so characters and panels on top are neither moved
-  nor stretched. A replacement samples the whole image; a retail atlas keeps the
-  sub-rectangle the game asked for, so white padding never appears. Use it for a
-  screen whose backdrop should fill the frame while its UI stays put (the guild
-  room, event/market backdrops). When an `expand`ed backdrop is narrower than
-  the frame (4:3 art on a wide screen), it is that art's edge that a
-  `left` / `right` HUD rule insets from - the backdrop is the screen's 2D canvas,
-  so the day/time clock stays inside the pillarbox instead of landing on the
-  black bar.
+  nor stretched. A replacement always samples the whole image: the mod kits ship
+  2x redraws that continue past the window the retail sheet was sampled through
+  (a 2:1 painting against a 4:3 sample), and keeping that window is what used to
+  pillarbox them. Only the retail texture itself keeps the sampled window, so an
+  unmodded install never shows the sheet's unused side. Use it for a screen whose
+  backdrop should fill the frame while its UI stays put (the guild room,
+  event/market backdrops). When an `expand`ed backdrop is narrower than the frame
+  (4:3 art on a wide screen), it is that art's edge that a `left` / `right` HUD
+  rule insets from - the backdrop is the screen's 2D canvas, so the day/time
+  clock stays inside the pillarbox instead of landing on the black bar.
 - `expand <u>[,<v>]` names the share of the sheet that actually holds the
   artwork, for a **flat** backdrop packed into a corner of a bigger atlas. Name
   the fraction rather than a pixel size (`0.625`, or `0.625,0.9375` when the art

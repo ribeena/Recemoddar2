@@ -625,16 +625,19 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
         // with the screen's height. The rest of the 2D layer keeps retail's
         // 4:3 mapping, so characters, windows and panels are neither moved
         // nor stretched with it - that is what distinguishes it from `bars`.
-        // A replacement samples the whole image; a retail atlas keeps the
-        // sub-rectangle the game asked for, so white padding never appears.
+        // `expand` means "show this picture", so any replacement is sampled
+        // whole: the mod kits ship 2x redraws that continue past the window
+        // the retail sheet was sampled through (a 2:1 image against a 4:3
+        // sample), and cropping to that window is what pillarboxed them. Only
+        // the retail texture itself keeps the sampled window, so an unmodded
+        // install never shows the sheet's unused side.
         int texW = 0, texH = 0;
         const bool replaced = tex::IsReplacementTexture(texture);
         if (tex::TextureSize(texture, texW, texH) && texW > 0 && texH > 0) {
             const float uSpan = u1 - u0;
             const float vSpan = v1 - v0;
-            const bool atlas = replaced && ReplacementKeepsAtlas(texture, texW, texH);
             float wantU = 1.0f, wantV = 1.0f;
-            ResolveSampleSpan(rule.cropU, rule.cropV, replaced, atlas, uSpan,
+            ResolveSampleSpan(rule.cropU, rule.cropV, replaced, false, uSpan,
                               vSpan, wantU, wantV);
             if (uSpan > 0.0f && vSpan > 0.0f &&
                 (wantU != uSpan || wantV != vSpan)) {
