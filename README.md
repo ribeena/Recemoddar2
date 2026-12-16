@@ -130,7 +130,7 @@ the engine's own layout constants:
 ; any value may carry a screen scope:  ... mode 6   |   ... mode 2,7,9
 worldmap_             = expand-pillar     ; town map, all time-of-day atlases
 boukenguild_bg        = expand-pillar     ; guild room: fill, leave the UI alone
-bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
+bmp/ivent/bg_         = expand-pillar     ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
 @0,0,260,120          = left 12 mode 1,6,8,11 ; day clock + pix counter
 @0,0,390,480 path pause_endless,item_win = left 0 mode 2,7,9
@@ -204,8 +204,9 @@ text.
   rect's shape - an unmodded install therefore looks exactly like retail, and an
   overlay drawn in design space (the town map's markers) stays on the art. Use
   it for a screen whose backdrop should fill the frame while its UI stays put
-  (event/market backdrops). Whatever the art does not cover is left alone, so
-  another backdrop or the 3D scene behind it shows through. When an `expand`ed
+  *and* whose sides are already covered by another backdrop or the 3D scene (the
+  guild board map over the guild room). Whatever the art does not cover is left
+  alone, so whatever sits behind it shows through. When an `expand`ed
   backdrop is narrower than the frame (4:3 art on a wide screen), it is that
   art's edge that a `left` / `right` HUD rule insets from - the backdrop is the
   screen's 2D canvas, so the day/time clock stays on the art instead of
