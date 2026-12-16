@@ -302,8 +302,10 @@ struct BatchRule {
 // 1/2/3/5 other pause pages, 6 the item grid (`0x49F8B8`, the encyclopedia).
 // The grid is a retail-centred layout whose cells are art but whose labels and
 // counts are per-glyph text batches with no asset path, so a rect anchor that
-// moves a cell leaves its icon and label behind. Rect rules are therefore
-// skipped on that page; path rules (the backdrop art) still apply.
+// moves a cell leaves its icon and label behind; the backdrop moves with the
+// pause rule and would leave the page off its own art. Every [HUD] rule is
+// therefore skipped on that page, which keeps the whole page at retail's 4:3
+// composition.
 bool OnPauseItemGrid() {
     if (!patch::KnownRetail()) return false;
     if ((*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u) != 9) {
@@ -332,14 +334,14 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         static bool logged = false;
         if (!logged) {
             logged = true;
-            LogAt(1, "presentation: pause item grid page; rect [HUD] rules "
-                     "skipped so cells, icons and labels stay together");
+            LogAt(1, "presentation: pause item grid page; [HUD] rules skipped "
+                     "so the page keeps retail's 4:3 composition");
         }
     }
     for (const HudRule& rule : Cfg().hud.rules) {
+        if (gridPage) continue;
         if (!(rule.modes & modeBit)) continue;
         if (rule.byRect) {
-            if (gridPage) continue;
             if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
                 continue;
             }
