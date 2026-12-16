@@ -227,15 +227,17 @@ text.
   money/level cluster and the shop clock share the top-left rect), and a rect
   alone would also catch an element of a *different* sheet that belongs to that
   other screen.
-- The pause **item-grid page** (the Encyclopedia, `0x49F8B8`) ignores `[HUD]`
-  rules entirely while it is open: its cells are drawn from the pause sheet, but
-  the icon, item name and count over each cell are per-glyph text batches with no
-  asset path, so anchoring a cell moves it away from its own label. The page keeps
-  the retail 4:3 composition and every piece stays centred together, backdrop
-  included. Merely highlighting the book in the tab strip does not count, so the
-  ordinary pause composition stays wide until the page is actually opened. The
-  page is identified from the pause overlay's own page-kind table and its
-  slide-in counter, so nothing is guessed from geometry.
+- The pause **content pages** (the item list `0x4812E4`, the Encyclopedia grid
+  `0x49F8B8`, equipment and the other book pages) ignore `[HUD]` rules entirely
+  while open: they are drawn from the pause sheets, but their rows mix in item
+  icons and per-glyph text batches with no asset path, so anchoring a plate moves
+  the art away from its own labels. Each page keeps the retail 4:3 composition
+  and every piece stays centred together, backdrop included; the status page -
+  the wide pause layout the rules are for - is unaffected. Merely highlighting a
+  book in the tab strip does not count, so the ordinary pause composition stays
+  wide until the page is actually opened. The page is identified from the pause
+  overlay's own page-kind table and its slide-in counter, so nothing is guessed
+  from geometry.
 - `spread <factor>` moves a batch away from the frame centre by `factor-1` times
   its own distance, without changing its size. It spends the wide screen's extra
   room on the *gaps* between things: market/haggle characters and windows end up

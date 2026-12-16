@@ -298,40 +298,46 @@ struct BatchRule {
 };
 
 // The pause overlay (`0x4820BA`) draws a sub-panel chosen by the page's kind,
-// `[0x74B2844 + [0x74B2878]*4]` (see the dispatch at 0x4829C7): 0 status,
-// 1/2/3/5 other pause pages, 6 the item grid (`0x49F8B8`, the encyclopedia).
-// The grid is a retail-centred layout whose cells are art but whose labels and
-// counts are per-glyph text batches with no asset path, so a rect anchor that
-// moves a cell leaves its icon and label behind; the backdrop moves with the
-// pause rule and would leave the page off its own art. Every [HUD] rule is
-// therefore skipped while that page is shown, which keeps the whole page at
-// retail's 4:3 composition.
+// `[0x74B2844 + [0x74B2878]*4]` (see the dispatch at 0x4829C7): 0 the status
+// page, 4 the "return to game" tab (no panel), 1/2/3/5/6 the content pages -
+// item list (`0x4812E4` -> `0x49B556`), equipment, the encyclopedia grid
+// (`0x49F8B8`) and friends.
+//
+// The content pages are retail-centred layouts that mix sheet art with
+// per-glyph text batches and loose item icons, neither of which carries an
+// asset path, so a rect anchor that moves a plate leaves its labels and icons
+// behind; the backdrop moves with the pause rule and would leave the page off
+// its own art. Every [HUD] rule is therefore skipped while a content page is
+// shown, which keeps the whole page at retail's 4:3 composition.
 //
 // The kind on its own is only the *highlighted* tab while the tab strip is up.
 // The overlay draws the sub-panel only while the page's slide-in counter
 // `[0x74B2880]` is non-zero (test at 0x4829C2), and the counter stays 0 until
 // the tab is confirmed (`0x480879` starts the dwell, `0x480841` bumps the
-// counter). Requiring it keeps the ordinary pause composition wide while the
-// encyclopedia book is merely selected, and switches the rules off only once
-// the page actually opens - including its slide-in and slide-out.
-bool OnPauseItemGrid() {
+// counter). Requiring it keeps the ordinary pause composition wide while a
+// book is merely selected, and switches the rules off only once the page
+// actually opens - including its slide-in and slide-out.
+bool OnPauseContentPage() {
     if (!patch::KnownRetail()) return false;
     if ((*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u) != 9) {
         return false;
     }
+    // Mode 9 also covers the daily report (page 1) and the loot pick (page 2);
+    // their overlays do not touch the pause page state, which may still hold
+    // the last pause page, so only the pause itself (page 0) may skip rules.
+    if (*reinterpret_cast<volatile int*>(0x6A4997Cu) != 0) return false;
     const int counter = *reinterpret_cast<volatile int*>(0x74B2880u);
     const unsigned page = *reinterpret_cast<volatile unsigned*>(0x74B2878u);
-    const unsigned kind = page <= 8
-        ? *reinterpret_cast<volatile unsigned*>(0x74B2844u + page * 4)
-        : 99u;
-    const bool grid = counter > 0 && kind == 6;
+    if (page > 8) return false;   // never a real page index
+    const unsigned kind = *reinterpret_cast<volatile unsigned*>(0x74B2844u + page * 4);
+    const bool content = counter > 0 && kind != 0 && kind != 4;
     static int last = -1;
-    if (static_cast<int>(grid) != last) {
-        last = grid ? 1 : 0;
-        LogAt(1, "pause: page=%u kind=%u counter=%d -> item grid %s", page, kind,
-              counter, grid ? "open, rules off" : "closed, rules on");
+    if (static_cast<int>(content) != last) {
+        last = content ? 1 : 0;
+        LogAt(1, "pause: page=%u kind=%u counter=%d -> %s", page, kind, counter,
+              content ? "content page, rules off" : "status/tab strip, rules on");
     }
-    return grid;
+    return content;
 }
 
 // First matching [HUD] line for a batch, using its design-space bounds. Rules
@@ -347,17 +353,17 @@ BatchRule MatchBatch(const std::string& path, float bx0, float by0,
         ? (*reinterpret_cast<volatile unsigned*>(0x438B1C0u) & 31u)
         : 31u;
     const unsigned modeBit = 1u << mode;
-    const bool gridPage = OnPauseItemGrid();
-    if (gridPage) {
+    const bool contentPage = OnPauseContentPage();
+    if (contentPage) {
         static bool logged = false;
         if (!logged) {
             logged = true;
-            LogAt(1, "presentation: pause item grid page; [HUD] rules skipped "
+            LogAt(1, "presentation: pause content page; [HUD] rules skipped "
                      "so the page keeps retail's 4:3 composition");
         }
     }
     for (const HudRule& rule : Cfg().hud.rules) {
-        if (gridPage) continue;
+        if (contentPage) continue;
         if (!(rule.modes & modeBit)) continue;
         if (rule.byRect) {
             if (cx < rule.x0 || cx >= rule.x1 || cy < rule.y0 || cy >= rule.y1) {
