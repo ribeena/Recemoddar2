@@ -211,6 +211,18 @@ LayerMap g_layerNext;     // mapping a `bars` backdrop asked for; next frame
 bool g_layerFrame = false;
 bool g_layerFrameNext = false;
 
+// An `expand`ed full-screen backdrop (`bmp/ivent/bg_`, the guild art) is also
+// its own 2D canvas: when it is narrower than the frame (4:3 art on a wide
+// screen) the HUD must inset from the art's edge, not from the physical screen
+// edge, or the day/time clock would land in the black bar. These carry the
+// backdrop's screen span the same way the `bars` layer map does.
+float g_backdropX0 = 0.0f;
+float g_backdropX1 = 0.0f;
+float g_backdropX0Next = 0.0f;
+float g_backdropX1Next = 0.0f;
+bool g_backdropFrame = false;
+bool g_backdropFrameNext = false;
+
 // 2D vertices reach the driver through DrawPrimitiveUP (slot 72), either from
 // the engine's Flush2D (0x405354) or from direct submissions such as the
 // rotated-sprite drawer (0x406241, clock wheel/hand). The device hook is the
@@ -415,6 +427,55 @@ void DumpEchoVerts(const float* verts, size_t count, size_t stride,
     }
 }
 
+// A pillarboxed 2D backdrop (`expand`, or a 4:3 art over a wide frame) does not
+// cover the whole render target, and the 3D scene behind it does: event
+// characters and the guild room are drawn *after* their 2D backdrop, so they
+// can stand in what should be the black bar. The bars are normally the frame
+// clear colour, so they sit under every draw. Repaint them here - on the
+// offscreen, after the whole frame is composed and before it is copied - so no
+// later draw can put anything back into them. Nothing legitimate lives there:
+// HUD rules inset from the backdrop's edge, not the physical edge.
+void MaskPillarboxSides(float backdropX0, float backdropX1) {
+    if (!g_wide || !g_device) return;
+    const float renderW = static_cast<float>(g_plan.renderW);
+    const LONG renderH = static_cast<LONG>(g_plan.renderH);
+    float x0 = backdropX0;
+    float x1 = backdropX1;
+    if (x0 < 0.0f) x0 = 0.0f;
+    if (x1 > renderW) x1 = renderW;
+    if (x0 <= 0.5f && x1 >= renderW - 0.5f) return;
+    Rect8 rects[2] = {};
+    DWORD n = 0;
+    if (x0 > 0.5f) {
+        rects[n].x1 = 0;
+        rects[n].y1 = 0;
+        rects[n].x2 = static_cast<LONG>(x0);
+        rects[n].y2 = renderH;
+        ++n;
+    }
+    if (x1 < renderW - 0.5f) {
+        rects[n].x1 = static_cast<LONG>(x1);
+        rects[n].y1 = 0;
+        rects[n].x2 = static_cast<LONG>(renderW);
+        rects[n].y2 = renderH;
+        ++n;
+    }
+    if (n == 0) return;
+    auto clear = Dev<ClearFn>(d3d8::kSlotClear);
+    const HRESULT hr = clear(g_device, n, rects, d3d8::kClearTarget,
+                             Cfg().display.barsColor, 1.0f, 0);
+    static bool logged = false;
+    if (!logged) {
+        logged = true;
+        LogAt(1, "presentation: masked the pillarbox at x=%.1f..%.1f (%u rect(s))",
+              x0, x1, static_cast<unsigned>(n));
+    }
+    if (FAILED(hr)) {
+        LogAt(0, "presentation: could not mask the pillarbox (0x%08lX)",
+              static_cast<unsigned long>(hr));
+    }
+}
+
 void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     const size_t stride = strideBytes / sizeof(float);
     // The 2D batches carry D3DFVF_XYZRHW | DIFFUSE | SPECULAR | TEX1 (0x1C4):
@@ -508,28 +569,41 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
     float scaleY = g_layer.sy;
     float offsetY = g_layer.offY;
     float fillScale = 0.0f;
+    // The 2D art's screen span: the retail canvas on a `bars` frame, the
+    // expanded backdrop's own span on an `expand` frame, and the whole frame
+    // otherwise. `left`/`right` insets are measured from this span so a HUD
+    // piece stays inside the pillarbox instead of jumping onto the black bar.
+    float frameLeft = 0.0f;
+    float frameRight = static_cast<float>(g_renderW);
+    float frameScale = g_layer.sx;
+    if (g_layerFrame || g_layerFrameNext) {
+        const LayerMap& m = g_layerFrameNext ? g_layerNext : g_layer;
+        frameLeft = m.offX;
+        frameRight = m.offX + m.width;
+        frameScale = m.sx;
+    } else if (g_backdropFrameNext || g_backdropFrame) {
+        frameLeft = g_backdropFrameNext ? g_backdropX0Next : g_backdropX0;
+        frameRight = g_backdropFrameNext ? g_backdropX1Next : g_backdropX1;
+        if (frameLeft < 0.0f) frameLeft = 0.0f;
+        if (frameRight > static_cast<float>(g_renderW)) {
+            frameRight = static_cast<float>(g_renderW);
+        }
+    }
+    if (frameRight < frameLeft) {
+        frameLeft = 0.0f;
+        frameRight = static_cast<float>(g_renderW);
+    }
     if (rule.name[0] == 'l') {          // left
         // A rect rule marks a HUD cluster: shift the whole rect's left edge to
-        // the screen edge so the pieces keep their relative layout. A path rule
+        // the frame edge so the pieces keep their relative layout. A path rule
         // moves the design origin (full-width art starts at x=0 anyway).
         // `rule.offset` is the inset in design units (`left 12`).
-        shift = rule.byRect ? (rule.offset - rule.rx0) * g_layer.sx
-                            : rule.offset * g_layer.sx;
-        // On a `bars` frame the canvas is placed by the backdrop, so the inset
-        // is measured from the art's left edge.
-        if (g_layerFrame || g_layerFrameNext) shift += g_layer.offX;
+        shift = (rule.byRect ? (rule.offset - rule.rx0) * frameScale
+                             : rule.offset * frameScale) + frameLeft;
     } else if (rule.name[0] == 'r') {   // right
-        if (g_layerFrame || g_layerFrameNext) {
-            shift = g_layer.offX + g_layer.width -
-                    (rule.byRect ? (rule.rx1 + rule.offset)
-                                 : (rule.x1 + rule.offset)) * g_layer.sx;
-        } else {
-            shift = rule.byRect
-                        ? static_cast<float>(g_renderW) -
-                              (rule.rx1 + rule.offset) * g_layer.sx
-                        : static_cast<float>(g_renderW) -
-                              (rule.x1 + rule.offset) * g_layer.sx;
-        }
+        shift = frameRight -
+                (rule.byRect ? (rule.rx1 + rule.offset)
+                             : (rule.x1 + rule.offset)) * frameScale;
     } else if (rule.name[0] == 'o') {   // offset
         shift = g_layer.offX + rule.offset * g_layer.sy;
     } else if (rule.name[0] == 'f' && rule.x1 - rule.x0 > 1.0f) {
@@ -580,6 +654,15 @@ void Transform2DBatch(float* verts, size_t count, size_t strideBytes) {
             scaleY = static_cast<float>(g_plan.renderH) / 480.0f;
             shift = (static_cast<float>(g_plan.renderW) - width) * 0.5f;
             offsetY = 0.0f;
+            // A full-canvas backdrop is the screen's 2D art: remember its
+            // span so `left`/`right` HUD rules inset from the art's edge
+            // rather than from the physical edge (which is a black bar when
+            // the art is 4:3 on a wide screen).
+            if (bx0 <= 1.0f && bx1 >= 639.0f) {
+                g_backdropX0Next = shift;
+                g_backdropX1Next = shift + width;
+                g_backdropFrameNext = true;
+            }
         }
     } else if (rule.name[0] == 'w' && rule.offset > 1.0f &&
                bx1 - bx0 > 1.0f) {
@@ -705,6 +788,10 @@ void ApplyWidescreen(const Plan& p) {
     g_layerNext = g_layerRetail;
     g_layerFrame = false;
     g_layerFrameNext = false;
+    g_backdropFrame = false;
+    g_backdropFrameNext = false;
+    g_backdropX0 = g_backdropX1 = 0.0f;
+    g_backdropX0Next = g_backdropX1Next = 0.0f;
 
     g_logLayoutLeft = g_wide ? Cfg().hud.logLayout : 0;
     g_logFrom = Cfg().hud.logFrom;
@@ -1195,12 +1282,34 @@ void Blit(void* device, void* back) {
     auto setVp = Dev<SetViewportFn>(d3d8::kSlotSetViewport);
     auto clear = Dev<ClearFn>(d3d8::kSlotClear);
 
+    // The frame is complete in the offscreen: mask a pillarboxed backdrop's
+    // sides there, before the copy, so the 3D layer that ran after the 2D
+    // backdrop cannot leave characters in the bars. This frame's span wins; the
+    // previous frame's is the fallback for the first frame of a slow fade.
+    if (g_wide && g_offSurf) {
+        float bx0 = 0.0f;
+        float bx1 = 0.0f;
+        bool haveSpan = false;
+        if (g_backdropFrameNext) {
+            bx0 = g_backdropX0Next;
+            bx1 = g_backdropX1Next;
+            haveSpan = true;
+        } else if (g_backdropFrame) {
+            bx0 = g_backdropX0;
+            bx1 = g_backdropX1;
+            haveSpan = true;
+        }
+        if (haveSpan) {
+            BindOffscreen(device);
+            MaskPillarboxSides(bx0, bx1);
+        }
+    }
+
     setRt(device, back, nullptr);
     g_ownRtBound = false;
     setVp(device, &g_fullVp);
     clear(device, 0, nullptr, d3d8::kClearTarget,
           Cfg().display.barsColor, 1.0f, 0);
-
     int dx = (g_plan.backW - g_plan.renderW) / 2;
     int dy = (g_plan.backH - g_plan.renderH) / 2;
     int dw = g_plan.renderW;
@@ -1702,6 +1811,14 @@ void BeforePresent(void* device) {
     g_layer = g_layerFrameNext ? g_layerNext : g_layerRetail;
     g_layerFrame = g_layerFrameNext;
     g_layerFrameNext = false;
+    if (g_backdropFrameNext) {
+        g_backdropX0 = g_backdropX0Next;
+        g_backdropX1 = g_backdropX1Next;
+        g_backdropFrame = true;
+    } else {
+        g_backdropFrame = false;
+    }
+    g_backdropFrameNext = false;
 
     // The backbuffer must be unbound before it can be locked.
     BindOffscreen(device);
@@ -1860,7 +1977,7 @@ void BeforeDraw(int slot) {
     // mesh textures): character/item billboards and mesh models are all
     // transformed draws, so Mode3D alone cannot tell them apart.  But item
     // icons and the item window itself are 2D UI draws that also bind
-    // bmp/item textures — they need the same class check.
+    // bmp/item textures â€” they need the same class check.
     const tex::FilterClass cls = tex::BoundFilterClass();
     const std::wstring* mode = nullptr;
     const char* label = nullptr;

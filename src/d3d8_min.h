@@ -54,6 +54,14 @@ struct LockedRect8 {
     void* pBits;
 };
 
+// D3DRECT: a clear rectangle for IDirect3DDevice8::Clear.
+struct Rect8 {
+    LONG x1;
+    LONG y1;
+    LONG x2;
+    LONG y2;
+};
+
 namespace d3d8 {
 
 // Device vtable slots (stock Direct3D 8 order).

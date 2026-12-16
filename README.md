@@ -130,7 +130,7 @@ worldmap_             = bars              ; town map, all time-of-day atlases
 boukenguild_bg        = expand            ; guild room: fill, leave the UI alone
 bmp/ivent/bg_         = expand            ; event/market art beyond the 4:3 crop
 bmp/system.bmp        = fill              ; cinematic bars span the full width
-@0,0,260,120          = left 12 mode 6,8  ; day clock + pix counter
+@0,0,260,120          = left 12 mode 1,6,8,11 ; day clock + pix counter
 @0,0,390,480 path pause_endless,item_win = left 0 mode 2,7,9
 @390,0,640,480 path pause_endless       = right 0 mode 2,7,9  ; pause right half
 ```
@@ -197,7 +197,11 @@ text.
   nor stretched. A replacement samples the whole image; a retail atlas keeps the
   sub-rectangle the game asked for, so white padding never appears. Use it for a
   screen whose backdrop should fill the frame while its UI stays put (the guild
-  room, event/market backdrops).
+  room, event/market backdrops). When an `expand`ed backdrop is narrower than
+  the frame (4:3 art on a wide screen), it is that art's edge that a
+  `left` / `right` HUD rule insets from - the backdrop is the screen's 2D canvas,
+  so the day/time clock stays inside the pillarbox instead of landing on the
+  black bar.
 - `expand <u>[,<v>]` names the share of the sheet that actually holds the
   artwork, for a **flat** backdrop packed into a corner of a bigger atlas. Name
   the fraction rather than a pixel size (`0.625`, or `0.625,0.9375` when the art
