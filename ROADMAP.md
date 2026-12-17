@@ -326,23 +326,119 @@ pages stay coherent. — **Met** at 1920×1080 borderless with the shipped rules
 
 ---
 
-## Phase 8 — Custom dungeon shaders (next)
+## Phase 8 — Shop and dungeon shaders / effects (next)
 
-The device layer already owns every replacement draw, so replacement meshes can be
-drawn with authored shaders instead of retail's fixed-function `0x152` stream.
+The device layer already owns every draw, so effects can be applied to replacement
+meshes and to selected retail draws. The order below is cheapest-and-most-visible
+first; every item ships with a fixed-function fallback.
 
-- [ ] Shader injection for replacement meshes (SM 2.0/3.0) with a fixed-function
-      fallback when the shader is missing or the device rejects it.
-- [ ] Capture and override the per-draw state the shader depends on (transforms,
-      lighting, fog, texture stages) instead of inheriting it blindly.
-- [ ] Voronoi / parallax dungeon ground.
-- [ ] Distortion glass.
-- [ ] Water / lava surface animation.
-- [ ] Authoring path: shader + parameters named by the override manifest beside the
-      `.glb`, so a mod ships art and effect together.
+### The ceiling (measured, not assumed)
+
+- **Shader models:** D3D8 exposes **vs_1_1 and ps_1_1–ps_1_4 only** (`ps_2_0` is
+  D3D9). Budget: 6 texture reads, 2 phases, ~8+6 arithmetic, no branching or loops.
+  That rules out bloom, SSAO and depth-based SSR.
+- **No framebuffer fetch, no MRT, no depth texture.** Anything that needs the frame
+  behind a surface uses a `CopyRects` snapshot of the current render target, the
+  previous frame's offscreen, or a scene pre-pass.
+- **Retail lighting is real:** `LIGHTING=1`, one directional light
+  `(0.2,0.4,0.2)`, diffuse 0.8 / ambient 0.6, `MODULATE2X` on top of vertex
+  colours: `tex × 2 × vc × (0.6 + 0.8·N·L)`. A custom shader must reproduce the
+  2× or the scene darkens.
+- **No tangents in the retail stream:** FVF `0x152` is pos/normal/diffuse/uv and
+  ps_1_4 has no `ddx/ddy`, so per-texel normal mapping only works on replacement
+  meshes authored with tangents (low priority).
+- **Animation is data:** stage `waterfile: bmp/umi/umi_000` + `wateranimnum: 30` +
+  `wateranimspeed` loads 30 separate 64×64 frames. `water.bmp` is a static model
+  texture, not the animation.
+
+### 8.0 Shader lab
+
+- [ ] `tests/shaderlab`: a standalone Win32 window that renders a captured shop
+      frame (or a flat test scene) behind draggable glass/floor/water quads and
+      **hot-loads `.psh` files**, so shader maths and asset masks iterate without
+      launching the game.
+- [ ] Assemble at runtime with `D3DAssemble` from `d3dcompiler_47.dll` (present on
+      every Win10/11). Verified on this machine: it returns ps_1_4 tokens
+      (`0xFFF...104`); modern `fxc.exe` refuses ps_1_x. No D3DX, no legacy SDK.
+- [ ] A D3D9 device for convenience with **ps_1_4 shaders only**, plus a state
+      header that mirrors retail (`MODULATE2X`, one light, fog 40–75). The shader
+      tokens are identical; only the API wrapper differs.
+- [ ] Keys: variant switch, drag quad, toggle mask, pause clock, F12 capture,
+      F5 reload. Print the ps_1_4 instruction/read count per variant.
+
+### 8.1 Texture sequences (unblocks the water bug, no shader)
+
+- [ ] Map the engine's `umi_000NN` requests onto one authored sheet
+      (`frames: 30, grid: 6×5`) or generate frames from a scrolling tile, so a
+      mod ships one image instead of 30. Applies to turibasi, uturikomi00,
+      ruri_last and every stage using `waterfile:`.
+- [ ] A plain "30 files" path already works today: `mods/bmp/umi/umi_00000..29.png`.
+
+### 8.2 Time of day and emissive light
+
+- [ ] Tint the window backdrop (`bg_noon.bmp`), lamp/window quads and dungeon
+      `hikari`/`tourou` surfaces from the game clock (world map already has
+      `nomal`/`yugata`/`night` art).
+- [ ] Additive lamp glow with a soft radial sprite; flicker optional.
+- [ ] Per-stage colour grade (`ps_1_1` matrix on 3D only): yougan hot, mori green,
+      koku_last cold.
+
+### 8.3 Glass
+
+- [ ] Shop window, jars, lampshades: fresnel rim + sphere-map/env reflection +
+      specular. ps_1_1 `texm3x3` + a small ramp/sphere map; additive where retail
+      already blends.
+- [ ] **Refraction:** sample the frame behind the glass with an offset UV. Order of
+      preference: (a) `CopyRects` snapshot at the first distorting draw — correct
+      and one copy per frame, works because transparents are drawn last; (b) the
+      previous frame's offscreen — zero cost, lags on camera moves; (c) an authored
+      sphere map — fake, cheapest. A full scene pre-pass is the fallback if draw
+      order interleaves opaque and transparent geometry.
+- [ ] Window parallax: offset `bg_noon` UVs with camera motion so the street gains
+      depth.
+- [ ] Distortion glass / heat haze on yougan and koku_last: scrolling noise UV
+      into the same snapshot.
+
+### 8.4 Water
+
+- [ ] Two scrolling layers + fresnel ramp + reflection from 8.3, replacing the
+      `umi` frames per stage.
+- [ ] Edge foam and caustics (masked additive quads) for turibasi, ruri_last,
+      uturikomi00.
+
+### 8.5 Floor reflections
+
+- [ ] Mask-driven sheen: a companion `_s` specular/reflection mask per floor texture
+      (`yuka_*`), so only wet/polished texels reflect.
+- [ ] Masked previous-frame reflection (no extra pass), then evaluate a true planar
+      pass: mirrored scene into a half-res RT with `SetClipPlane`, replayed through
+      the draw hook, sampled projectively by `yuka_*` draws. Costly; scope to the
+      shop floor only.
+- [ ] Puddle/wet-floor masks for city and dungeon floors.
+
+### 8.6 Decor-keyed variants
+
+- [ ] Resolve dependent assets from the chosen shop decor — the loader already sees
+      `xfile/wall/kabe_*`, `xfile/floor/yuka_*` and `xfile/jutan/*`, so a rule such
+      as `shop_window@wall=kabe_jya,floor=yuka_jya,rug=shop_jutan_jya` can match
+      curtains/pillars/window art to the chosen set, with a plain fallback.
+- [ ] Per-decor tint fallback when no variant art exists.
+
+### 8.7 Grass and particles (geometry injection, not just shaders)
+
+- [ ] Append quads/draws when a map loads: planar grass in mori_dun/city, leaves,
+      rain, dust motes; stage `windlerf`/`windfire` drives the sway phase.
+- [ ] Alpha-tested cards with a VS wind curve; keep the retail depth/alpha state.
+
+### Authoring
+
+- [ ] Shader + parameters named by the override manifest beside the `.glb`/texture,
+      so a mod ships art and effect together.
 
 Risk: retail's stream layout and state changes are shared with fixed-function draws;
-shader bindings must be scoped to the replacement draw and restored afterwards.
+shader bindings must be scoped to the effect draw and restored afterwards. Mid-hooks
+are byte-pinned to 1.108, and the shop's `MODULATE2X`/light constants must be
+reproduced exactly or the scene shifts brightness.
 
 ---
 
