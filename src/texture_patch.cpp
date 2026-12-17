@@ -21,9 +21,11 @@
 
 #include "config.h"
 #include "d3d8_min.h"
+#include "json_min.h"
 #include "log.h"
 #include "proxy.h"
 #include "runtime_patch.h"
+#include "sequence_match.h"
 #include "sprite_patch.h"
 
 #include <windows.h>
@@ -31,8 +33,11 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <cctype>
 #include <cstring>
 #include <cwctype>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -144,7 +149,29 @@ std::unordered_map<void*, std::string> g_paths;  // texture pointer -> LoadImage
 // "is this object ours?" for a pointer that may have been freed and reissued
 // to a retail texture: g_map values alone would then misreport the newcomer.
 std::unordered_set<void*> g_ours;
-std::unordered_map<std::string, std::wstring> g_lookup;  // game path -> file ("" none)
+// One lookup result per game path. A sequence frame resolves to the sheet plus
+// the frame's cell; everything else is a plain whole-file replacement.
+struct LookupResult {
+    std::wstring file;       // single image, or the sheet for a sequence
+    int frame = -1;          // >= 0: index of the cell to crop from `file`
+    int cols = 0;
+    int rows = 0;
+    bool rowMajor = true;    // sequence cell order
+};
+std::unordered_map<std::string, LookupResult> g_lookup;  // game path -> source
+// Sequence manifests, discovered next to the requested asset. Keyed by the
+// lower-case asset directory ("bmp/umi"). Parsed once per directory.
+struct SequenceRule {
+    std::string pattern;     // lower-case asset stem with a %0Nd frame field
+    std::wstring sheet;      // absolute path to the authored sheet
+    int frames = 0;
+    int cols = 0;
+    int rows = 0;
+    bool rowMajor = true;
+};
+std::unordered_map<std::wstring, std::vector<SequenceRule>> g_seqRules;
+// Decoded sheets, so a 30-frame sequence decodes the sheet once, not 30 times.
+std::unordered_map<std::wstring, std::shared_ptr<Decoded>> g_seqSheets;
 FilterClass g_boundClass = FilterClass::Other;  // class of stage-0 bound texture
 void* g_boundTexture = nullptr;  // final stage-0 texture (after shims/overrides)
 CRITICAL_SECTION g_cs;
@@ -543,8 +570,200 @@ FilterClass ClassifyPath(const char* path) {
 // Override lookup.
 // ---------------------------------------------------------------------------
 
-bool FindOverride(const char* gamePath, std::wstring& found) {
-    found.clear();
+// ---------------------------------------------------------------------------
+// Texture sequences.
+//
+// Some retail art is a numbered frame series rather than one image: the water
+// animation asks LoadImage for bmp/umi/umi_00000..umi_00029 (stage `waterfile:`
+// plus `wateranimnum:`), 30 separate 64x64 files. A mod can ship one authored
+// sheet instead, described by a `*.sequence.json` beside it:
+//
+//   { "pattern": "bmp/umi/umi_%05d", "sheet": "umi_sheet.png",
+//     "frames": 30, "grid": [6, 5] }
+//
+// `pattern` is the extensionless asset stem, with one printf-style decimal
+// field for the frame index. `sheet` is relative to the manifest's directory;
+// `grid` is [columns, rows] and defaults to row-major, `order: "column"` flips
+// it. The loader crops each cell and builds the normal mip chain, so the game
+// still receives 30 ordinary textures at the retail path. Matching lives in
+// sequence_match.h so it can be unit-tested without a device.
+// ---------------------------------------------------------------------------
+
+// Parse every `*.sequence.json` in one directory (once) into the rule cache.
+void LoadSequenceRules(const std::wstring& diskDir) {
+    const std::wstring key = Lower(diskDir);
+    {
+        EnterCriticalSection(&g_cs);
+        const bool known = g_seqRules.find(key) != g_seqRules.end();
+        LeaveCriticalSection(&g_cs);
+        if (known) return;
+    }
+
+    std::vector<SequenceRule> rules;
+    WIN32_FIND_DATAW fd{};
+    const std::wstring wildcard = diskDir + L"\\*.sequence.json";
+    HANDLE h = FindFirstFileW(wildcard.c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        int scanned = 0;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (++scanned > 64) break;
+            const std::wstring path = diskDir + L"\\" + fd.cFileName;
+            std::vector<uint8_t> bytes;
+            if (!ReadFileBytes(path, bytes)) continue;
+            // Editors often save a UTF-8 BOM; the parser is strict.
+            size_t start = 0;
+            if (bytes.size() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB &&
+                bytes[2] == 0xBF) {
+                start = 3;
+            }
+            JsonParser parser(std::string(bytes.begin() + start, bytes.end()));
+            const JsonValue root = parser.parse();
+            if (!parser.ok() || root.type != JsonValue::Object) {
+                LogAt(0, "sequence: %ls: %s", path.c_str(), parser.error().c_str());
+                continue;
+            }
+
+            SequenceRule rule;
+            rule.pattern = root.string("pattern");
+            for (char& c : rule.pattern) {
+                if (c == '\\') c = '/';
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            const std::string sheet = root.string("sheet");
+            rule.frames = static_cast<int>(root.num("frames", 0));
+            const JsonValue* grid = root.find("grid");
+            if (grid && grid->type == JsonValue::Array &&
+                grid->arrayValue.size() >= 2) {
+                rule.cols = static_cast<int>(grid->arrayValue[0].numberValue);
+                rule.rows = static_cast<int>(grid->arrayValue[1].numberValue);
+            }
+            const std::string order = root.string("order", "row");
+            rule.rowMajor = order != "column" && order != "col";
+
+            if (rule.pattern.empty() || sheet.empty() || rule.frames <= 0 ||
+                rule.cols <= 0 || rule.rows <= 0 ||
+                rule.cols * rule.rows < rule.frames) {
+                LogAt(0, "sequence: %ls: needs pattern, sheet, frames and grid "
+                         "[cols,rows]", path.c_str());
+                continue;
+            }
+
+            std::wstring sheetPath = AnsiToWide(sheet.c_str());
+            for (wchar_t& c : sheetPath) if (c == L'/') c = L'\\';
+            while (!sheetPath.empty() && sheetPath.front() == L'\\') {
+                sheetPath.erase(sheetPath.begin());
+            }
+            sheetPath = diskDir + L"\\" + sheetPath;
+            if (!FileExists(sheetPath)) {
+                LogAt(0, "sequence: %ls: sheet %ls not found", path.c_str(),
+                      sheetPath.c_str());
+                continue;
+            }
+            rule.sheet = sheetPath;
+            LogAt(1, "sequence: %ls: %s frames=%d grid=%dx%d%s", path.c_str(),
+                  rule.pattern.c_str(), rule.frames, rule.cols, rule.rows,
+                  rule.rowMajor ? "" : " column-major");
+            rules.push_back(std::move(rule));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+
+    EnterCriticalSection(&g_cs);
+    g_seqRules[key] = std::move(rules);
+    LeaveCriticalSection(&g_cs);
+}
+
+// Resolve an asset stem through the sequence manifests in its directory.
+bool MatchSequence(const std::string& stem, LookupResult& out) {
+    const size_t slash = stem.find_last_of('/');
+    const std::string assetDir = (slash == std::string::npos)
+                                     ? std::string()
+                                     : stem.substr(0, slash);
+    std::wstring dir = AnsiToWide(assetDir.c_str());
+    for (wchar_t& c : dir) if (c == L'/') c = L'\\';
+    const std::wstring diskDir = ExeDir() + L"\\" + Cfg().textures.overrideDir +
+                                 (dir.empty() ? L"" : L"\\" + dir);
+    LoadSequenceRules(diskDir);
+
+    const std::wstring key = Lower(diskDir);
+    EnterCriticalSection(&g_cs);
+    auto it = g_seqRules.find(key);
+    if (it != g_seqRules.end()) {
+        for (const SequenceRule& rule : it->second) {
+            int frame = -1;
+            if (!seq::MatchPattern(rule.pattern, stem, frame)) continue;
+            if (frame < 0 || frame >= rule.frames) continue;
+            out.file = rule.sheet;
+            out.frame = frame;
+            out.cols = rule.cols;
+            out.rows = rule.rows;
+            out.rowMajor = rule.rowMajor;
+            LeaveCriticalSection(&g_cs);
+            return true;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return false;
+}
+
+// Decode a sequence sheet once and keep it; frame loads crop from the cache.
+std::shared_ptr<Decoded> GetSequenceSheet(const std::wstring& path) {
+    {
+        EnterCriticalSection(&g_cs);
+        auto it = g_seqSheets.find(path);
+        if (it != g_seqSheets.end()) {
+            auto sheet = it->second;
+            LeaveCriticalSection(&g_cs);
+            return sheet;
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+
+    std::vector<uint8_t> bytes;
+    if (!ReadFileBytes(path, bytes)) return nullptr;
+    std::wstring ext = path;
+    const size_t dot = ext.find_last_of(L'.');
+    ext = (dot == std::wstring::npos) ? std::wstring() : Lower(ext.substr(dot));
+    auto sheet = std::make_shared<Decoded>();
+    if (!DecodeBytes(WideToAnsi(ext), bytes, *sheet)) return nullptr;
+
+    EnterCriticalSection(&g_cs);
+    if (g_seqSheets.size() > 32) g_seqSheets.clear();
+    g_seqSheets[path] = sheet;
+    LeaveCriticalSection(&g_cs);
+    return sheet;
+}
+
+// Copy one grid cell out of a decoded sheet. Sequence sheets are uncompressed
+// (PNG/TGA/BMP); a DDS sheet would need block-aware cropping.
+bool CropFrame(const Decoded& sheet, const LookupResult& r, Decoded& out) {
+    if (sheet.compressed) return false;
+    const int cw = sheet.width / r.cols;
+    const int ch = sheet.height / r.rows;
+    if (cw <= 0 || ch <= 0) return false;
+    int col = 0, row = 0;
+    if (!seq::FrameCell(r.frame, r.cols, r.rows, r.rowMajor, col, row)) return false;
+
+    const int x0 = col * cw;
+    const int y0 = row * ch;
+    out.width = cw;
+    out.height = ch;
+    out.format = sheet.format;
+    out.compressed = false;
+    out.blockBytes = 0;
+    out.pixels.resize(static_cast<size_t>(cw) * ch * 4);
+    for (int y = 0; y < ch; ++y) {
+        const uint8_t* src =
+            sheet.pixels.data() + (static_cast<size_t>(y0 + y) * sheet.width + x0) * 4;
+        std::memcpy(out.pixels.data() + static_cast<size_t>(y) * cw * 4, src,
+                    static_cast<size_t>(cw) * 4);
+    }
+    return true;
+}
+
+bool FindOverride(const char* gamePath, LookupResult& out) {
+    out = LookupResult();
     if (!gamePath || !*gamePath) return false;
 
     // Cache positive and negative lookups: the same asset is loaded on every
@@ -553,9 +772,9 @@ bool FindOverride(const char* gamePath, std::wstring& found) {
         EnterCriticalSection(&g_cs);
         auto it = g_lookup.find(gamePath);
         if (it != g_lookup.end()) {
-            found = it->second;
+            out = it->second;
             LeaveCriticalSection(&g_cs);
-            return !found.empty();
+            return !out.file.empty();
         }
         LeaveCriticalSection(&g_cs);
     }
@@ -588,7 +807,7 @@ bool FindOverride(const char* gamePath, std::wstring& found) {
     if (!ext.empty()) exts.push_back(ext);
 
     auto tryPath = [&](const std::wstring& p) -> bool {
-        if (FileExists(p)) { found = p; return true; }
+        if (FileExists(p)) { out.file = p; return true; }
         return false;
     };
 
@@ -607,12 +826,19 @@ bool FindOverride(const char* gamePath, std::wstring& found) {
         }
     }
 
+    // A numbered frame series resolves to one authored sheet when the direct
+    // files are absent. The cache above keeps the frame->cell mapping stable.
+    if (out.file.empty()) {
+        const std::string norm = seq::NormalizeStem(gamePath);
+        MatchSequence(norm, out);
+    }
+
     {
         EnterCriticalSection(&g_cs);
-        g_lookup[gamePath] = found;
+        g_lookup[gamePath] = out;
         LeaveCriticalSection(&g_cs);
     }
-    return !found.empty();
+    return !out.file.empty();
 }
 
 // ---------------------------------------------------------------------------
@@ -827,29 +1053,41 @@ void ApplyOverride(const char* path, void* previous, void* original,
         }
     }
 
-    std::wstring file;
-    if (!FindOverride(path, file)) {
+    LookupResult source;
+    if (!FindOverride(path, source)) {
         LogAt(3, "textures: no override for %s", path);
         return;
     }
     ++g_stats.matched;
 
-    std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(file, bytes)) {
-        LogAt(0, "textures: could not read %ls", file.c_str());
-        ++g_stats.failed;
-        return;
-    }
-
-    std::wstring ext = file;
-    const size_t dot = ext.find_last_of(L'.');
-    ext = (dot == std::wstring::npos) ? std::wstring() : Lower(ext.substr(dot));
-
     Decoded decoded;
-    if (!DecodeBytes(WideToAnsi(ext), bytes, decoded)) {
-        LogAt(0, "textures: unsupported image %ls", file.c_str());
-        ++g_stats.failed;
-        return;
+    if (source.frame >= 0) {
+        // A numbered frame series resolved to one authored sheet: crop the
+        // frame's cell from the shared decode, so the sheet is read once.
+        auto sheet = GetSequenceSheet(source.file);
+        if (!sheet || !CropFrame(*sheet, source, decoded)) {
+            LogAt(0, "textures: %s: cannot crop frame %d from %ls", path,
+                  source.frame, source.file.c_str());
+            ++g_stats.failed;
+            return;
+        }
+    } else {
+        std::vector<uint8_t> bytes;
+        if (!ReadFileBytes(source.file, bytes)) {
+            LogAt(0, "textures: could not read %ls", source.file.c_str());
+            ++g_stats.failed;
+            return;
+        }
+
+        std::wstring ext = source.file;
+        const size_t dot = ext.find_last_of(L'.');
+        ext = (dot == std::wstring::npos) ? std::wstring() : Lower(ext.substr(dot));
+
+        if (!DecodeBytes(WideToAnsi(ext), bytes, decoded)) {
+            LogAt(0, "textures: unsupported image %ls", source.file.c_str());
+            ++g_stats.failed;
+            return;
+        }
     }
 
     // Retail asks D3DX for a green color key on .bmp assets, and the .x loader
@@ -859,7 +1097,7 @@ void ApplyOverride(const char* path, void* previous, void* original,
         if (decoded.compressed) {
             LogAt(1, "textures: %s uses a green key but %ls is compressed; "
                      "green pixels will stay opaque (use a PNG with alpha)",
-                  path, file.c_str());
+                  path, source.file.c_str());
         } else {
             ApplyGreenKey(decoded);
         }
@@ -874,7 +1112,7 @@ void ApplyOverride(const char* path, void* previous, void* original,
 
     EnterCriticalSection(&g_cs);
     g_map[original] = Override{ours, decoded.width, decoded.height, g_present,
-                               retailW, retailH, file};
+                               retailW, retailH, source.file};
     g_ours.insert(ours);
     g_class[ours] = cls;
     g_paths[ours] = path;
@@ -882,9 +1120,15 @@ void ApplyOverride(const char* path, void* previous, void* original,
 
     ++g_stats.replaced;
     const int mips = decoded.compressed ? 1 : MipCount(decoded.width, decoded.height);
-    LogAt(1, "textures: %s -> %ls (%dx%d, %d mip(s), retail %dx%d) ours=%p", path,
-          file.c_str(), decoded.width, decoded.height, mips, retailW, retailH,
-          ours);
+    if (source.frame >= 0) {
+        LogAt(1, "textures: %s -> %ls frame %d/%dx%d (%dx%d, %d mip(s)) ours=%p",
+              path, source.file.c_str(), source.frame, source.cols, source.rows,
+              decoded.width, decoded.height, mips, ours);
+    } else {
+        LogAt(1, "textures: %s -> %ls (%dx%d, %d mip(s), retail %dx%d) ours=%p",
+              path, source.file.c_str(), decoded.width, decoded.height, mips,
+              retailW, retailH, ours);
+    }
 }
 
 // LoadxFileImages (0x471B24): every texture referenced by a retail .x mesh.

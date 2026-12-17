@@ -353,26 +353,42 @@ first; every item ships with a fixed-function fallback.
 
 ### 8.0 Shader lab
 
-- [ ] `tests/shaderlab`: a standalone Win32 window that renders a captured shop
+- [x] `tests/shaderlab`: a standalone Win32 window that renders a captured shop
       frame (or a flat test scene) behind draggable glass/floor/water quads and
       **hot-loads `.psh` files**, so shader maths and asset masks iterate without
-      launching the game.
-- [ ] Assemble at runtime with `D3DAssemble` from `d3dcompiler_47.dll` (present on
+      launching the game. Four starter variants: `glass` (screen-space
+      refraction), `floor` (masked reflection), `water` (two scrolling layers),
+      `tint` (time-of-day grade).
+- [x] Assemble at runtime with `D3DAssemble` from `d3dcompiler_47.dll` (present on
       every Win10/11). Verified on this machine: it returns ps_1_4 tokens
       (`0xFFF...104`); modern `fxc.exe` refuses ps_1_x. No D3DX, no legacy SDK.
-- [ ] A D3D9 device for convenience with **ps_1_4 shaders only**, plus a state
-      header that mirrors retail (`MODULATE2X`, one light, fog 40–75). The shader
-      tokens are identical; only the API wrapper differs.
-- [ ] Keys: variant switch, drag quad, toggle mask, pause clock, F12 capture,
-      F5 reload. Print the ps_1_4 instruction/read count per variant.
+- [x] A D3D9 device for convenience with **ps_1_4 shaders only**. The shader
+      tokens are identical; only the API wrapper differs. The retail state header
+      (`MODULATE2X`, one light, fog) is the next addition before integration.
+- [x] Keys: variant switch, drag quad, toggle mask/preset, pause clock, F12
+      capture, F5 reload. `--selftest` renders every variant to BMP. Prints the
+      assembled token count per shader.
+- [x] Finding: ps_1_4 picks the **sampled texture stage from the destination
+      register** of `texld`, so a dependent scene read must write `r0` (stage 0).
+      Writing `r2` silently sampled stage 2 (the env map). Documented in
+      `tests/shaderlab/shaders/glass.psh`.
 
 ### 8.1 Texture sequences (unblocks the water bug, no shader)
 
-- [ ] Map the engine's `umi_000NN` requests onto one authored sheet
-      (`frames: 30, grid: 6×5`) or generate frames from a scrolling tile, so a
-      mod ships one image instead of 30. Applies to turibasi, uturikomi00,
-      ruri_last and every stage using `waterfile:`.
-- [ ] A plain "30 files" path already works today: `mods/bmp/umi/umi_00000..29.png`.
+- [x] Map the engine's `umi_000NN` requests onto one authored sheet
+      (`frames: 30, grid: 6×5`), so a mod ships one image instead of 30. Applies
+      to turibasi, uturikomi00, ruri_last and every stage using `waterfile:`.
+      Implemented at the texture seam: a `*.sequence.json` beside the sheet names
+      the asset `pattern` (e.g. `bmp/umi/umi_%05d`), `frames` and `grid`; the
+      loader crops each cell and builds the retail mip chain. The sheet is
+      decoded once and shared across the 30 loads.
+- [x] `tools/umi_pack.py` builds the starter sheet + manifest from the retail
+      `umi_00000..29` frames (pure Python: BMP in, PNG out).
+- [x] A plain "30 files" path still works: `mods/bmp/umi/umi_00000..29.png`;
+      direct files win over a sequence.
+- [x] `tests/sequence_test` covers stem normalization, printf-pattern matching,
+      row/column cell mapping; the WIC decode + crop path was checked against
+      the retail frames (cell 0/1/7/29 byte-identical).
 
 ### 8.2 Time of day and emissive light
 

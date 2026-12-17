@@ -680,6 +680,47 @@ different folder, or set `Enable=0` to disable. For a test run, pass
 `-ModsDir <folder>` to `run_in_game.ps1`; it is copied into the clean install's
 `mods\`.
 
+### Animated texture sequences (one sheet instead of N files)
+
+Some retail animation is a numbered file series. The water layer is
+`bmp/umi/umi_00000` … `umi_00029` (stage `waterfile:` + `wateranimnum:30`), 30
+separate 64×64 files. `water.bmp` is unrelated: it is a static model material.
+To replace the series, ship one sheet plus a `*.sequence.json` beside it:
+
+```
+mods\bmp\umi\umi_sheet.png           # 6 x 5 grid of 64x64 cells
+mods\bmp\umi\umi.sequence.json
+```
+
+```json
+{
+  "pattern": "bmp/umi/umi_%05d",
+  "sheet": "umi_sheet.png",
+  "frames": 30,
+  "grid": [6, 5]
+}
+```
+
+- `pattern` is the **extensionless**, slash-normalized asset stem the loader
+  sees, with one printf decimal field for the frame. `.bmp`/`.tga`/`.t` are
+  ignored when matching, so the same rule covers `LoadImage` and mesh textures.
+- `sheet` is relative to the manifest. `grid` is `[columns, rows]`, row-major
+  unless `"order": "column"`. Cells must be equal size; the sheet may be larger
+  than retail (e.g. 2× tiles) and gets the normal mip chain.
+- Direct frame files still win: ship `umi_00007.png` if only one frame differs.
+
+No individual frames are required, and the game still receives 30 ordinary
+textures at the retail paths. Generate a starter sheet from retail art with:
+
+```
+python tools/umi_pack.py "<extracted>/bmp/umi" \
+    --out-dir "<game>/mods/bmp/umi" --name umi
+```
+
+It writes `umi_sheet.png` (384×320) and `umi.sequence.json`; repaint the cells
+from there. The packer and matcher are covered by `tests/sequence_test.exe`
+(and `build_sequence_test.bat`).
+
 ## Character sprite atlases (Phase 5)
 
 Enable with `[Sprites] Enable=1`. A character slot is overridden by a manifest
