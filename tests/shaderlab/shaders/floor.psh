@@ -1,0 +1,15 @@
+ps_1_4
+; Recemoddar2 shader lab - floor sheen / masked reflection, ps_1_4.
+;
+; t0 = floor texture UV (tiled)
+; t1 = screen UV, v flipped (the frame "below" the floor)
+; t2 = reflection mask UV
+;
+; c0 = (time, unused, unused, reflection strength)
+
+texld r0, t0          ; floor
+texld r1, t1          ; mirrored frame
+texld r2, t2          ; mask
+mul r1, r1, c0.w
+mul r1, r1, r2
+add r0, r0, r1

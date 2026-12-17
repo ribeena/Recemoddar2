@@ -1,0 +1,27 @@
+ps_1_4
+; Recemoddar2 shader lab - glass / refraction, ps_1_4.
+;
+; t0 = screen UV of the quad (aligned with the frame behind it)
+; t1 = tiling ripple/noise UV
+; t2 = env/sphere UV
+;
+; c0 = (time, distortion, alpha, env strength)
+; c1 = (1.0, mask toggle, aspect, unused)
+;
+; ps_1_4 selects the sampled stage from the DESTINATION register of texld,
+; so the scene must be written to r0 (stage 0) and the env to r3 (stage 3).
+; The dependent read of the scene is the second-phase texld r0, r1.
+;
+; The engine-side version binds the CopyRects snapshot of the frame instead of
+; the backdrop texture.
+
+texld r0, t1          ; ripple normal (r=dx, g=dy) from stage 1
+texcrd r1.rgb, t0     ; screen UV
+mov r1.a, c1.x        ; q = 1
+mad r1.rgb, r0, c0.y, r1
+phase
+texld r0, r1          ; displaced scene sample (dependent read, stage 0)
+texld r3, t2          ; environment reflection (stage 2)
+mul r3, r3, c0.w
+add r0, r0, r3
+mov r0.a, c0.z

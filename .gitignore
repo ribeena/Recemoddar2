@@ -11,3 +11,10 @@ tests/*.exe
 tests/*.obj
 tests/recemoddar2.ini
 tests/captures/
+tests/shaderlab/*.exe
+tests/shaderlab/*.obj
+tests/shaderlab/shots/
+
+# Python
+__pycache__/
+*.pyc

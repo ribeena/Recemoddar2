@@ -1,0 +1,10 @@
+ps_1_4
+; Recemoddar2 shader lab - time-of-day grade, ps_1_4.
+;
+; t0 = frame UV (full screen)
+; c0 = multiply colour (time-of-day tint)
+; c1 = additive glow (warm dusk / cool night lift)
+
+texld r0, t0
+mul r0, r0, c0
+add r0, r0, c1
