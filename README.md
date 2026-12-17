@@ -1,4 +1,4 @@
-# Recemoddar2 — Phases 1–4
+# Recemoddar2 - Phases 1-6
 
 The v2 single-DLL replacement for the Recemoddar + FancyScreenPatch + dxwrapper
 stack. It ships as **`d3d8.dll`**, sits beside `recettear.exe`, loads the real
@@ -11,8 +11,11 @@ See [`ROADMAP.md`](ROADMAP.md) for the full plan. This project covers Phase 1
 post-process pixel shader), Phase 3 (**texture pipeline**: device-layer
 replacement textures without touching the engine image struct, green-colorkey
 parity with retail BMPs, and native ownership of the game's pause/echo render
-targets), and Phase 4 (**static scene meshes**: draw a `.glb`/`.obj` in place of
-a `.x` while the original `.x` stays loaded for collision and floor data).
+targets), Phase 4 (**static scene meshes**: draw a `.glb`/`.obj` in place of
+a `.x` while the original `.x` stays loaded for collision and floor data),
+Phase 5 (**sprite atlases**: manifest-driven frames, new animation ids and an
+in-memory `.idx` table), and Phase 6 (**widescreen HUD**: `Aspect=wide` plus the
+data-driven `[HUD]` anchoring rules).
 
 ## Build
 
@@ -692,7 +695,9 @@ mods\bmp\chr\chr00_run_right.png     # optional per-frame override art
 The manifest is the **single source of truth**. It carries three things:
 
 - `frames` + `atlas_grid` / `sheet_size` — retail geometry (rect, cell offset,
-  fragments), generated once by `tools/chr_unpack.py`.
+  fragments), generated once by `chr_unpack.py` (in the separate
+  `recettear-re/tools/` project); this repo ships the result under
+  `overrides/chr/`.
 - `frame_overrides` — replacement art for a frame id. `"like": 40` copies frame
   40's retail geometry, so a modder can add a brand-new frame id without
   hand-writing the packing. `"key": [r,g,b]` keys a solid background out

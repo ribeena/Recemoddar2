@@ -1,21 +1,23 @@
 # Single-DLL Recettear mod — roadmap
 
 Goal: replace the Recemoddar + FancyScreenPatch + dxwrapper/dgVoodoo stack with **one
-drop-in `d3d8.dll`** that does its own DLL proxying and runtime patching.
+drop-in `d3d8.dll`** that does its own DLL proxying and runtime patching. Content
+overrides are driven by JSON/INI data: no `formdata.bin` regeneration and no archive
+repack.
 
 Legend: `[ ]` todo · `[~]` in progress · `[x]` done · `[!]` blocked
 
-Status: **Phase 1 complete**, **Phase 2 complete**, **Phase 3 complete** (`build.bat`
-builds `d3d8.dll`; proxy loads the real DLL, hooks `CreateDevice`, patches 25 device
-slots + typed `Reset`/`CreateTexture` hooks, forwards through the thunks, and controls
-presentation). Verified in-game: windowed/borderless sizing, a 4:3 offscreen target with
-pillarbox, `Aspect=stretch`, per-draw 2D/3D filtering with texture-class splits
-(sprites/items/mesh), and a grayscale post-process shader
-all work on the Day 45 shop (real 3D, indexed draws). Texture replacement works for
-PNG/TGA/BMP/DDS (incl. DXT) with the engine image struct untouched, the pause/echo
-render targets are left native so the dungeon pause screen renders correctly, and a
-game-driven device `Reset` rebuilds the offscreen with overrides still bound afterwards.
-Pixel-level comparison against vanilla and true widescreen UI are still todo.
+Status: **Phases 0–6 complete** and shipped as **`v1.0.0`** (commit `837964d`,
+`d3d8.dll` sha256 `6B8349EBD5F4AA5F543844E42190C8C275A91B495D611F6BBB894226D69775FB`).
+Phase 7 is optional, Phase 8 (custom dungeon shaders) is the next planned work.
+Two Phase 1/4 checks remain open; see **Verification status** for what is proven
+in-game and what is not.
+
+What is in the box: a proxy that loads the real `d3d8.dll` and patches the live
+`IDirect3D8`/`IDirect3DDevice8` vtables in place, a wide 2D layer with data-driven HUD
+anchoring, texture/geometry/sprite overrides from JSON manifests, and a config surface
+covering display, filtering, post-process, textures, models and sprites. Retail stays
+unmodified on disk.
 
 ---
 
@@ -47,9 +49,9 @@ Pixel-level comparison against vanilla and true widescreen UI are still todo.
 ## Phase 1 — Single-DLL foundation (`d3d8.dll`)
 
 Ship one `d3d8.dll` next to `recettear.exe`; no dxwrapper, no dgVoodoo, no FancyScreenPatch.
-Implemented in this repo - see `README.md`.
+Implemented in this repo — see `README.md`.
 
-- [x] Create the new project/repo (or new folder in this repo) with x86/Debug+Release.
+- [x] Create the new project/repo with x86/Debug+Release.
 - [x] Port the `d3d8log` proxy: load the real DLL by full path from `System32`/`SysWOW64`.
 - [x] In-place device vtable patch with arity-agnostic `pushad`/`popad`/`jmp [original]` thunks.
 - [x] Hook at minimum: `CreateDevice`, `CreateTexture`, `SetTexture`, `SetStreamSource`,
@@ -61,6 +63,8 @@ Implemented in this repo - see `README.md`.
       `CreateDevice` 1024×768 fullscreen, vtable patched 26/26, frame 600 =
       600 presents / 3600 draws / 4200 textures set / 71 textures created, no crash.
 - [ ] Pixel-level frame capture comparison against vanilla (same scene, same frame).
+      Still open: visual parity is judged from screenshots and in-game play, not a
+      per-pixel diff.
 - [x] Config file + file logging (`OutputDebugString` and a log file).
 - [x] Runtime patcher scaffold: fail-safe byte writes (expected-bytes check) and the
       retail 1.108 size gate; no exe addresses applied yet.
@@ -78,7 +82,7 @@ in the log. — **Met** in the clean-copy run above.
 
 ---
 
-## Phase 2 — Presentation & shaders (complete)
+## Phase 2 — Presentation & shaders (complete except the shader pack)
 
 Implemented in `src/presentation.cpp` / `src/d3d8_min.h` — see `README.md`.
 
@@ -87,9 +91,12 @@ Implemented in `src/presentation.cpp` / `src/d3d8_min.h` — see `README.md`.
       correction, centring).
 - [x] Arbitrary resolution via a **4:3 offscreen render target** blitted centred with
       letterbox/pillarbox (`Aspect=game`) or stretched (`Aspect=stretch`); engine
-      `width/height` globals written to `0x5CBC04/08`. `Aspect=game` preserves retail's
-      4:3 framing; **true widescreen UI/scene expansion** is deferred (needs the `0x519338`
-      constant + `UI_UV_Layout` work in Phase 6).
+      `width/height` globals written to `0x5CBC04/08`.
+- [x] **Widescreen** (`Aspect=wide`): the backbuffer is the offscreen, the aspect float at
+      `0x519338` is written to the frame aspect (so the projection builder widens), and
+      the finished 2D vertices are rewritten at the device seam (`DrawPrimitiveUP`,
+      slot 72). Retail's 640×480 layer keeps its vertical scale and is anchored by the
+      `[HUD]` rules in Phase 6. This was originally deferred and is now shipped.
 - [x] Frame limiter / vsync (`FPSCap`, `VSync` via `D3DSWAPEFFECT_COPY_VSYNC`).
 - [x] Texture filtering / anisotropic filtering via per-draw `SetTextureStageState`
       overrides, split 2D/3D by FVF (`Mode2D`/`Mode3D`, `MaxAnisotropy`). World-space
@@ -102,7 +109,7 @@ Implemented in `src/presentation.cpp` / `src/d3d8_min.h` — see `README.md`.
 - [x] Offscreen render target: redirect the game frame to a 960×720 (for 1280×720) RT and
       blit to the backbuffer.
 - [~] Shader pack: `grayscale` post-process (`ps_1_1`, `Strength` blend) implemented and
-      verified in 3D; FXAA / sharpening / scaling / CRT are later.
+      verified in 3D; FXAA / sharpening / scaling / CRT are **not** started.
 - [x] Window menu: hide the game's `File` menu bar (`MenuBar=alt|hide|show`); with `alt`
       it re-attaches only while Alt is held.
 - [x] Device-lost recovery: `TestCooperativeLevel` is checked at frame start and a
@@ -146,6 +153,11 @@ Replaces dimension mutation with device-layer texture ownership. Implemented in
       needed and are not reproduced; the `imgPointers` leak cannot occur because
       the struct is never grown.
 - [x] Max-size clamp (`[Textures] MaxSize`), managed textures (reset-safe).
+- [x] Replacement lookup is `.dds` → `.png` → `.tga` → `.bmp` per size tier, with
+      full mip chains generated on replace (retail-parity box filtering).
+- [x] Item icon filtering: 2D item-list icons are classified as `Item` too, so they
+      are filtered exactly like the 3D item view (default `ModeItems=point`) instead
+      of falling through to `Mode2D`.
 
 **Phase 3b — render targets and the pause/echo effect (complete):**
 
@@ -188,7 +200,7 @@ Visual-only: original `.x` stays loaded for collision/floor data; replacement is
 - [x] Reproduce the retail render state per draw: the game's own material, texture,
       cull, depth, alpha, fog and lighting state is left in place and used as-is.
 - [ ] Custom vertex/pixel shaders for replacement meshes (SM 2.0/3.0) — deferred;
-      the fixed-function `0x152` stream matches retail.
+      the fixed-function `0x152` stream matches retail. Tracked as Phase 8.
 - [x] Override lookup: `mods/xfile/…/name.glb` beside the original `.x`.
 - [x] Authoring rule: replacement must sit in the original's coordinate space / origin /
       scale. The loader converts glTF's right-handed space to retail's left-handed
@@ -203,46 +215,104 @@ Visual-only: original `.x` stays loaded for collision/floor data; replacement is
       normalised packed bytes); normalisation must not be applied to indices.
 - [x] Accept a Blender export made with `+Y Up` disabled: `[Models] Axis=auto`
       detects the rotated bounds against the retail mesh and un-rotates.
+- [x] Disable/enable the whole pipeline by config (`[Models] Enable=0`, restart).
+      There is **no runtime toggle**; the acceptance wording below used to imply one.
 
 Notes: retail contains 53 subsets for the Day 45 shop (one per `.x` material-list
 entry), not 22 unique materials, so the default `IndexMode=primitive` maps glTF
 primitive order to `DrawSubset` index. Retail keeps authored winding for mirrored
 frames, so the loader must not reverse indices. The replacement is authored in
-`.x` space by `xfile_to_gltf.py`; `TwoSided=1` is available for assets whose
-winding differs. Exporting from Blender with `Materials` disabled collapses each
-multi-material object to one primitive, loses 6 subsets and shifts the mapping;
-the loader logs a warning for that.
+`.x` space by `recettear-re/tools/xfile_to_gltf.py`; `TwoSided=1` is available for
+assets whose winding differs. Exporting from Blender with `Materials` disabled
+collapses each multi-material object to one primitive, loses 6 subsets and shifts
+the mapping; the loader logs a warning for that.
 
-**Acceptance:** `shop_1st.glb` (and one dungeon prop) render in place of the `.x`; collision and movement
-unchanged; toggle back to the original at runtime. — **Met for `shop_2nd.glb`**
-(the Day 45 shop), including a Blender-edited re-export; a dungeon prop is still
-untested.
-
----
-
-## Phase 5 — Sprite / animation `.idx` extension
-
-Use RE's solved format instead of reading the packed original at runtime.
-
-- [ ] Port the `.idx` parser (`0x479F78` layout) and sheet loader (`0x473070`) knowledge.
-- [ ] Load `formdata.bin` tables and the 32×32 tile packing (68 slots).
-- [ ] Consume the `chr_unpack.py` atlas + JSON manifest format.
-- [ ] Append extra animation frames from loose PNGs via the manifest.
-- [ ] Rebuild the in-memory sheet / frame list without depending on the original pack.
-- [ ] Validate frame timing and anchor (frame cell, not crop — see RE notes).
-
-**Acceptance:** a character with added frames animates correctly in-game.
+**Acceptance:** `shop_1st.glb` (and one dungeon prop) render in place of the `.x`;
+collision and movement unchanged; disable by config restores the original. — **Met
+for `shop_2nd.glb`** (the Day 45 shop), including a Blender-edited re-export; a
+dungeon prop is still **untested**.
 
 ---
 
-## Phase 6 — FancyScreenPatch HUD/layout port
+## Phase 5 — Sprite / animation `.idx` extension (complete except sheet growth)
 
-- [ ] Extract FSP's HUD coordinate table (115 `Hijack` sites / ~279 blocks) into data.
-- [ ] Apply the HUD-width and per-widget rects at runtime.
-- [ ] Verify the pause/blur and save-slot cases FSP documents as glitches.
-- [ ] Port float interpolation / camera smoothing only if still wanted.
+Uses RE's solved format instead of reading the packed original at runtime. Implemented
+in `src/sprite_patch.cpp` / `src/chr_atlas.cpp`; enabled with `[Sprites] Enable=1`.
 
-**Acceptance:** widescreen HUD matches FSP output at 16:9 and 21:9.
+- [x] Port the `.idx` layout (`0x479F78`) and sheet-loader (`0x473070`) knowledge into
+      `recettear-re/tools/chr_unpack.py`, which emits `overrides/chr/chrNN.json`
+      (retail geometry + the `.idx` block table) plus the atlas PNG.
+- [x] Load the `formdata.bin` tables and the 32×32 tile packing: 68 **character
+      slots**, 512 tiles in a 512×1024 sheet. (The old note called the 68 a tile count;
+      they are unrelated numbers.)
+- [x] Consume the atlas + JSON manifest format; the manifest is the **single source of
+      truth** and is looked up as `overrides\chr\chrNN.json` then `mods\chr\chrNN.json`.
+- [x] Append extra animation frames from loose PNGs via `frame_overrides`, with
+      `"like": <id>` geometry inheritance, `"key"` colour-keying (border-connected only)
+      and `"side_split"` for left/right facing separation.
+- [x] Apply the `animations` table to the in-memory `.idx` record at first draw and
+      extend fragment counts/starts in memory: `formdata.bin` and the archive are never
+      rewritten. A manifest without `animations` falls back to a loose `idx/<name>` file.
+- [x] Frame geometry/anchor authored to retail rules (centred horizontally, bottom-aligned
+      in the retail cell, uniform for every frame and strip; delays come from the
+      manifest row).
+- [ ] Grow the sheet beyond 512 tiles. New frames consume ~26 tiles each; the shipped
+      test set has room for roughly 20 more before the sheet itself must move.
+- [ ] Cheat/expression sheets and other `.idx` tables beyond character animation —
+      same format, not exercised yet.
+- [ ] Validate a full multi-character mod (several `chrNN` manifests at once) in a long
+      session.
+
+**Acceptance:** a character with added frames animates correctly in-game. — **Met** for
+the left-idle-beside-right-run case in the README.
+
+---
+
+## Phase 6 — Widescreen HUD and layout (replaces the FancyScreenPatch port)
+
+FSP's approach was to hijack 115 exe sites (~279 blocks) and rewrite coordinates. This
+repo does it from data instead: at the device seam the 2D layer is remapped, and
+`[HUD]` rules in `recemoddar2.ini` anchor individual **flush batches** without touching
+the engine's layout constants. Implemented in `src/presentation.cpp`,
+`src/widescreen.cpp` and the mid-hooks; documented in `README.md`.
+
+- [x] Wide 2D layer: rewrite `DrawPrimitiveUP` vertices from the engine's 640×480 space
+      to the frame (`x' = x/widthScale*scaleX+shift`, uniform vertical scale), for
+      `Flush2D` batches, glyph runs and the direct rotated-sprite drawer alike.
+- [x] `[HUD]` rules keyed by asset-path substring or 640×480 `@rect`, with per-screen
+      `mode` scopes, `path` sheet filters on rects, `w<units>` width floors, and
+      first-match-wins ordering.
+- [x] Anchors: `left`/`right` (with design-unit insets), `centre`, `fill`, `bars`,
+      `expand`, `expand-pillar`, `spread <factor>`, `widen <units>`, numeric nudges.
+- [x] Backdrops: 4:3 `bars` pillarbox, `expand` at screen height with sides left alone,
+      `expand-pillar` painting `BarsColor` into the uncovered sides, fractional
+      `expand <u>[,<v>]` crop for flat art packed in an atlas, art-edge measurement so
+      HUD insets stay on the art, and pillarbox masking of the sampled band.
+- [x] Wide mode repaints the game's own frame clear with `BarsColor`; clears of the
+      game's render targets are left alone.
+- [x] Pause/status composition: calendar and character panels to the screen edges, gap
+      in the middle; the status page keeps the wide rules.
+- [x] Pause **content pages** (Items `0x4812E4`, Encyclopedia grid `0x49F8B8`, equipment,
+      the other book pages) are retail-composed while open — every rule is skipped — and
+      wide again on the tab strip. Keyed on the page-kind table
+      (`[0x74B2844 + [0x74B2878]*4]`) and the slide-in counter `[0x74B2880]`, so merely
+      highlighting a book changes nothing.
+- [x] Wide-mode cull: hide overflow the 4:3 canvas used to clip instead of letting it
+      spill into the side bars.
+- [x] Mid-function hooks (`[Widescreen] EnableMidHooks`) for quads whose geometry is
+      fixed before the device: title backdrop and the title/event fade rectangles; the
+      echo render-target pass maps the design canvas to the frame.
+- [x] Filtering class check that lets 2D item icons follow the 3D item rule, and a
+      `w<units>` floor on the level-bar HUD rule so small list icons (32 units) and
+      single glyphs (~10) stay put.
+- [ ] Compare against FancyScreenPatch output at 16:9 and 21:9. Never attempted — this
+      is a different mechanism, so the old "match FSP" acceptance no longer applies;
+      21:9 is untested.
+- [ ] Camera smoothing / float interpolation from FSP — not ported (optional).
+
+**Acceptance:** wide layouts are correct at 16:9 without per-screen exe patches; content
+pages stay coherent. — **Met** at 1920×1080 borderless with the shipped rules (see
+**Verification status** for the manual-capture caveat).
 
 ---
 
@@ -252,6 +322,63 @@ Use RE's solved format instead of reading the packed original at runtime.
 - [ ] Animated/skinned model replacement (needs glTF skinning driven by `.x` animation).
 - [ ] In-game settings menu for the mod.
 - [ ] Installer/uninstaller.
+- [ ] Additional post-process effects (FXAA, sharpening, scaling, CRT) — Phase 2's open box.
+
+---
+
+## Phase 8 — Custom dungeon shaders (next)
+
+The device layer already owns every replacement draw, so replacement meshes can be
+drawn with authored shaders instead of retail's fixed-function `0x152` stream.
+
+- [ ] Shader injection for replacement meshes (SM 2.0/3.0) with a fixed-function
+      fallback when the shader is missing or the device rejects it.
+- [ ] Capture and override the per-draw state the shader depends on (transforms,
+      lighting, fog, texture stages) instead of inheriting it blindly.
+- [ ] Voronoi / parallax dungeon ground.
+- [ ] Distortion glass.
+- [ ] Water / lava surface animation.
+- [ ] Authoring path: shader + parameters named by the override manifest beside the
+      `.glb`, so a mod ships art and effect together.
+
+Risk: retail's stream layout and state changes are shared with fixed-function draws;
+shader bindings must be scoped to the replacement draw and restored afterwards.
+
+---
+
+## Verification status
+
+**Verified in-game** (retail 1.108): windowed 1280×720 and borderless 1920×1080
+(2D scale 2.25, 240 px bars), the Day 45 shop, title screen, town map, guild room and
+guild board, dungeon pause/echo, the pause Encyclopedia page and the pause Items page,
+texture replacement in every format, sprite atlas with a new left-facing idle, and a
+Blender-round-tripped `shop_2nd.glb`.
+
+**Confirmed by manual capture only:** the pause page timing (wide on the tab strip,
+retail-composed once a book opens). The replay harness drifts at the pause transition,
+so those states are judged from F10 screenshots, not automated runs.
+
+**Not verified:** 21:9; a dungeon prop as a `.glb` replacement; fullscreen alt-tab
+device loss (blocked `Reset` while the game's RT textures are live); animated models;
+shader pack beyond `grayscale`.
+
+**Release:** tag `v1.0.0` at `837964d`; assets `d3d8.dll` and `recemoddar2.ini` on the
+GitHub release. The tree is standalone (its own `src/`, `tests/`, `overrides/`).
+
+---
+
+## Packaging notes
+
+- This repo ships `tools/formdata_patch.py` only. The generators referenced above
+  (`chr_unpack.py`, `xfile_to_gltf.py`, `xfile_export.py`, `archive.py`, `lzss.py`,
+  `d3d8_state.py`, `d3d8log/`) live in the separate `recettear-re` project.
+- `overrides/chr/*.json` is generated retail geometry, committed so a manifest can
+  inherit frames without running the generator.
+- `mods/` is user content: it is not part of the repo, and a missing override is a
+  normal (cached) negative lookup, so add files before launching.
+- `tests/` builds its own exes (`smoketest`, `loader_test`, `atlas_test`,
+  `hudini_test`) and drives the game through `run_in_game.ps1`; captured frames and
+  replays are workspace-local.
 
 ---
 
@@ -260,8 +387,10 @@ Use RE's solved format instead of reading the packed original at runtime.
 - Reimplementing retail on D3D11 (that is `recettear-re`, a separate product).
 - Porting RE's PBR / shadow maps / SSR — they need the full re-engineered renderer.
 - OpenUSD support.
-- Full FancyScreenPatch feature parity (wrappers, Special K, etc.).
+- Full FancyScreenPatch feature parity (wrappers, Special K, etc.); HUD layout is
+  solved with data rules instead.
 - Changing retail collision/physics.
+- Rewriting `formdata.bin` or repacking the archive (all extensions happen in memory).
 
 ---
 
@@ -269,23 +398,28 @@ Use RE's solved format instead of reading the packed original at runtime.
 
 | Need | Source |
 |---|---|
-| D3D8 proxy + in-place vtable hooks | `tools/d3d8log/d3d8log.c` |
-| Retail render state per draw | `d3d8log` captures + `tools/d3d8_state.py` |
-| glTF parser | `src/graphics/model.cpp` (`LoadFromGltf`) |
-| `.x` → glTF/JSON | `tools/xfile_export.py`, `tools/xfile_to_gltf.py` |
-| Archive/LZSS/CRC | `src/data/archives.*`, `tools/archive.py`, `tools/lzss.py` |
-| Sprite `.idx` + atlas | `tools/chr_unpack.py`, `src/graphics/chr_atlas.*` |
-| Function/address map | `docs/functions.md`, `docs/architecture.md`, `docs/ui-layout.md` |
-| Format reference | `docs/formats.md` |
+| D3D8 proxy + in-place vtable hooks | `recettear-re/tools/d3d8log/d3d8log.c` |
+| Retail render state per draw | `d3d8log` captures + `recettear-re/tools/d3d8_state.py` |
+| glTF parser | `recettear-re/src/graphics/model.cpp` (`LoadFromGltf`) |
+| `.x` → glTF/JSON | `recettear-re/tools/xfile_export.py`, `recettear-re/tools/xfile_to_gltf.py` |
+| Archive/LZSS/CRC | `recettear-re/src/data/archives.*`, `tools/archive.py`, `tools/lzss.py` |
+| Sprite `.idx` + atlas | `recettear-re/tools/chr_unpack.py`, `recettear-re/src/graphics/chr_atlas.*` |
+| Function/address map | `recettear-re/docs/functions.md`, `docs/architecture.md`, `docs/ui-layout.md` |
+| Format reference | `recettear-re/docs/formats.md` |
 
 ---
 
 ## Main risks
 
-1. **Identifying which model is drawn** at the device level (Phase 4) — needs careful
-   tagging, but RE's maps make it tractable.
+1. **Identifying which model is drawn** at the device level — mitigated by tagging in
+   `Load3D` and patching `DrawSubset`; still sensitive to a new exe build.
 2. **D3D8→D3D9 fidelity** — fixed-function edge cases (fog, `MODULATE2X`, alpha test).
-   Mitigate by starting with passthrough and comparing captures.
-3. **Animated `.x` models** — explicitly deferred; keep Phase 4 static-only.
+   Mitigated by passthrough-first and capture comparison.
+3. **Animated `.x` models** — explicitly deferred; replacement is static-only.
 4. **Exe version drift** — pin to retail 1.108 (SHA-256
    `19691ebc…ac50`) and fail safe if the hash differs.
+5. **Mid-hook fragility** — the title/fade hooks are byte-pinned to 1.108; a moved code
+   site needs `EnableMidHooks=0` and a new address.
+6. **HUD rule maintenance** — shared sheets mean one `@rect` can catch another screen's
+   element; `mode` scopes, `path` filters and `w` floors exist for that, and new screens
+   should be verified before adding broad rules.
