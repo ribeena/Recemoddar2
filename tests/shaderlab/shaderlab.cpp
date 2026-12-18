@@ -30,19 +30,29 @@
 // renders each variant, writes <variant>.bmp plus backdrop.bmp, and exits.
 
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
 #include <windowsx.h>
+#include <wincodec.h>
 #include <cstdio>
 #include <cstdarg>
 #include <cstdint>
 #include <cstring>
+#include <cctype>
 #include <cmath>
+#include <algorithm>
 #include <string>
 #include <vector>
 
+// The shared glTF/OBJ loader. It is self-contained (json_min + DirectXMath),
+// so the lab renders exactly the geometry the injected build will draw.
+#include "model_loader.h"
+
 #pragma comment(lib, "d3d9.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -201,6 +211,116 @@ static bool LoadBMP(const std::string& path, Bitmap* out) {
     }
     fclose(f);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// WIC (PNG/JPEG) - the packed images in a .glb and the retail pane/sprite art.
+// ---------------------------------------------------------------------------
+
+static IWICImagingFactory* g_wic = nullptr;
+
+static IWICImagingFactory* WicFactory() {
+    if (g_wic) return g_wic;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IWICImagingFactory, (void**)&g_wic))) {
+        g_wic = nullptr;
+    }
+    return g_wic;
+}
+
+// Decodes any WIC-supported image (PNG/JPEG/BMP) to top-down BGRA.
+static bool DecodeImageBytes(const void* data, size_t size, Bitmap* out,
+                             std::string* error) {
+    out->width = out->height = 0;
+    out->pixels.clear();
+    IWICImagingFactory* wic = WicFactory();
+    if (!wic) {
+        if (error) *error = "WIC unavailable";
+        return false;
+    }
+    HGLOBAL mem = GlobalAlloc(GHND, size);
+    if (!mem) {
+        if (error) *error = "out of memory";
+        return false;
+    }
+    if (void* p = GlobalLock(mem)) {
+        memcpy(p, data, size);
+        GlobalUnlock(mem);
+    }
+    IStream* stream = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(CreateStreamOnHGlobal(mem, TRUE, &stream)) && stream) {
+        IWICBitmapDecoder* decoder = nullptr;
+        IWICBitmapFrameDecode* frame = nullptr;
+        IWICFormatConverter* convert = nullptr;
+        if (SUCCEEDED(wic->CreateDecoderFromStream(stream, nullptr,
+                                                   WICDecodeMetadataCacheOnDemand,
+                                                   &decoder)) &&
+            SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+            SUCCEEDED(wic->CreateFormatConverter(&convert)) &&
+            SUCCEEDED(convert->Initialize(frame, GUID_WICPixelFormat32bppBGRA,
+                                          WICBitmapDitherTypeNone, nullptr, 0.0,
+                                          WICBitmapPaletteTypeCustom))) {
+            UINT w = 0, h = 0;
+            if (SUCCEEDED(convert->GetSize(&w, &h)) && w && h && w <= 8192 && h <= 8192) {
+                out->width = int(w);
+                out->height = int(h);
+                out->pixels.resize(size_t(w) * h);
+                const UINT stride = w * 4;
+                if (SUCCEEDED(convert->CopyPixels(nullptr, stride, stride * h,
+                                                  (BYTE*)out->pixels.data()))) {
+                    ok = true;
+                }
+            }
+        }
+        if (convert) convert->Release();
+        if (frame) frame->Release();
+        if (decoder) decoder->Release();
+        stream->Release();
+    } else {
+        GlobalFree(mem);
+    }
+    if (!ok) {
+        out->width = out->height = 0;
+        out->pixels.clear();
+        if (error) *error = "decode failed";
+    }
+    return ok;
+}
+
+static bool DecodeImageFile(const std::string& path, Bitmap* out, std::string* error) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) {
+        if (error) *error = "missing " + path;
+        return false;
+    }
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::vector<uint8_t> bytes(size > 0 ? size_t(size) : 0);
+    const bool read = size > 0 && fread(bytes.data(), size_t(size), 1, f) == 1;
+    fclose(f);
+    if (!read) {
+        if (error) *error = "empty " + path;
+        return false;
+    }
+    return DecodeImageBytes(bytes.data(), bytes.size(), out, error);
+}
+
+// Copies a rectangular region. `src` is top-down BGRA.
+static Bitmap CropBitmap(const Bitmap& src, int x, int y, int w, int h) {
+    Bitmap out;
+    if (w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > src.width || y + h > src.height)
+        return out;
+    out.width = w;
+    out.height = h;
+    out.pixels.resize(size_t(w) * h);
+    for (int row = 0; row < h; ++row) {
+        memcpy(out.pixels.data() + size_t(row) * w,
+               src.pixels.data() + size_t(y + row) * src.width + x, size_t(w) * 4);
+    }
+    return out;
 }
 
 static void MakeNoise(std::vector<uint32_t>& px, int w, int h) {
@@ -369,6 +489,332 @@ static void BuildScene(std::vector<uint32_t>& px, int w, int h) {
 }
 
 // ---------------------------------------------------------------------------
+// glTF scene backdrop
+// ---------------------------------------------------------------------------
+//
+// The overlays are only meaningful over the surfaces they will sit on, so the
+// lab can render a real converted stage: the shop mesh for glass/floor, the
+// dungeon mesh for water. Geometry is drawn into an off-screen target and that
+// target becomes t0, which is the stand-in for the in-game CopyRects snapshot.
+
+struct ScenePart {
+    UINT verts = 0;
+    int material = -1;
+    bool water = false;  // material name contains "mizu"
+};
+
+static void SetBlend(IDirect3DDevice9* dev, bool enabled,
+                     DWORD src = D3DBLEND_SRCALPHA, DWORD dst = D3DBLEND_INVSRCALPHA);
+
+struct Scene {
+    rec2::model::Mesh mesh;
+    std::vector<ScenePart> parts;
+    std::vector<IDirect3DTexture9*> textures;  // one per material, may be null
+    std::string path;
+    bool loaded = false;
+    float center[3] = { 0, 0, 0 };
+    float radius = 10.0f;
+};
+
+static Scene g_shop;
+static Scene g_dungeon;
+static bool g_flipZ = false;  // compare the glb's own handedness with retail's
+static DWORD g_cullMode = D3DCULL_CW;  // the converted stages are CCW-front
+
+static std::wstring WidenPath(const std::string& text) {
+    if (text.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, nullptr, 0);
+    std::wstring out(size_t(n > 0 ? n - 1 : 0), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, &out[0], n);
+    return out;
+}
+
+static std::string NarrowPath(const std::wstring& text) {
+    if (text.empty()) return std::string();
+    const int n = WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string out(size_t(n > 0 ? n - 1 : 0), '\0');
+    if (n > 0) WideCharToMultiByte(CP_ACP, 0, text.c_str(), -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+static bool ContainsNoCase(const std::string& text, const char* needle) {
+    std::string hay = text, n = needle;
+    for (char& c : hay) c = (char)tolower((unsigned char)c);
+    for (char& c : n) c = (char)tolower((unsigned char)c);
+    return hay.find(n) != std::string::npos;
+}
+
+static void ReleaseScene(Scene& scene) {
+    for (IDirect3DTexture9* t : scene.textures)
+        if (t) t->Release();
+    scene.parts.clear();
+    scene.textures.clear();
+    scene.mesh = rec2::model::Mesh();
+    scene.loaded = false;
+}
+
+// Loads the mesh, uploads one vertex buffer per primitive and decodes the
+// packed base-colour images. Returns false (with the previous scene released)
+// when the file is absent or unreadable, so the procedural backdrop takes over.
+static bool LoadScene(IDirect3DDevice9* dev, const std::string& path, Scene& scene,
+                      bool animeWater) {
+    ReleaseScene(scene);
+    const std::wstring wide = WidenPath(path);
+    std::string error;
+    if (!rec2::model::Load(wide, scene.mesh, error)) {
+        Log("shaderlab: scene %s not loaded: %s", path.c_str(), error.c_str());
+        return false;
+    }
+    scene.path = path;
+    if (g_flipZ) {
+        for (rec2::model::Part& part : scene.mesh.parts) {
+            for (rec2::model::Vertex& v : part.vertices) {
+                v.z = -v.z;
+                v.nz = -v.nz;
+            }
+        }
+    }
+
+    for (const rec2::model::Part& part : scene.mesh.parts) {
+        ScenePart gpu;
+        gpu.verts = UINT(part.vertices.size());
+        gpu.material = int(part.materialIndex);
+        if (part.materialIndex < scene.mesh.materials.size()) {
+            const std::string& name = scene.mesh.materials[part.materialIndex].name;
+            gpu.water = animeWater && ContainsNoCase(name, "mizu");
+        }
+        scene.parts.push_back(gpu);
+    }
+
+    scene.textures.resize(scene.mesh.materials.size(), nullptr);
+    for (size_t m = 0; m < scene.mesh.materials.size(); ++m) {
+        const rec2::model::Material& mat = scene.mesh.materials[m];
+        if (mat.image < 0 || size_t(mat.image) >= scene.mesh.images.size()) continue;
+        const rec2::model::Image& img = scene.mesh.images[size_t(mat.image)];
+        Bitmap bmp;
+        std::string imageError;
+        bool ok = false;
+        if (!img.data.empty()) {
+            ok = DecodeImageBytes(img.data.data(), img.data.size(), &bmp, &imageError);
+        } else if (!img.uri.empty()) {
+            std::wstring dir = scene.mesh.baseDir;
+            std::wstring file = WidenPath(img.uri);
+            for (wchar_t& c : file) if (c == L'/') c = L'\\';
+            ok = DecodeImageFile(NarrowPath(dir + L"\\" + file), &bmp, &imageError);
+        }
+        if (ok) {
+            scene.textures[m] = MakeTexture(dev, bmp.width, bmp.height, bmp.pixels.data());
+        } else {
+            Log("shaderlab: %s image %s: %s", path.c_str(), img.name.c_str(),
+                imageError.c_str());
+        }
+    }
+
+    // Bounds from the vertices. Converted stages keep the retail coords, but
+    // also carry huge backdrop planes; those would swamp the auto camera, so a
+    // "focus" box ignores any part whose extent is over 60 units.
+    bool first = true, focusAny = false;
+    float lo[3] = { 0, 0, 0 }, hi[3] = { 0, 0, 0 };
+    float flo[3] = { 0, 0, 0 }, fhi[3] = { 0, 0, 0 };
+    for (const rec2::model::Part& part : scene.mesh.parts) {
+        float plo[3] = { 0, 0, 0 }, phi[3] = { 0, 0, 0 };
+        bool partAny = false;
+        for (const rec2::model::Vertex& v : part.vertices) {
+            const float p[3] = { v.x, v.y, v.z };
+            for (int i = 0; i < 3; ++i) {
+                if (!partAny) { plo[i] = phi[i] = p[i]; }
+                else { if (p[i] < plo[i]) plo[i] = p[i]; if (p[i] > phi[i]) phi[i] = p[i]; }
+            }
+            partAny = true;
+        }
+        if (!partAny) continue;
+        for (int i = 0; i < 3; ++i) {
+            if (first) { lo[i] = hi[i] = plo[i]; }
+            else { if (plo[i] < lo[i]) lo[i] = plo[i]; if (phi[i] > hi[i]) hi[i] = phi[i]; }
+        }
+        first = false;
+        const float ex = phi[0] - plo[0], ey = phi[1] - plo[1], ez = phi[2] - plo[2];
+        if (std::max(ex, std::max(ey, ez)) > 60.0f) continue;
+        for (int i = 0; i < 3; ++i) {
+            if (!focusAny) { flo[i] = plo[i]; fhi[i] = phi[i]; }
+            else { if (plo[i] < flo[i]) flo[i] = plo[i]; if (phi[i] > fhi[i]) fhi[i] = phi[i]; }
+        }
+        focusAny = true;
+    }
+    if (!first) {
+        const float* boxLo = focusAny ? flo : lo;
+        const float* boxHi = focusAny ? fhi : hi;
+        for (int i = 0; i < 3; ++i) scene.center[i] = (boxLo[i] + boxHi[i]) * 0.5f;
+        const float dx = boxHi[0] - boxLo[0], dy = boxHi[1] - boxLo[1],
+                    dz = boxHi[2] - boxLo[2];
+        scene.radius = 0.5f * sqrtf(dx * dx + dy * dy + dz * dz);
+        if (scene.radius < 0.5f) scene.radius = 5.0f;
+    }
+    scene.loaded = true;
+
+    int waterParts = 0;
+    for (const ScenePart& p : scene.parts) if (p.water) ++waterParts;
+    Log("shaderlab: scene %s: %zu parts, %zu materials, radius %.1f%s", path.c_str(),
+        scene.parts.size(), scene.mesh.materials.size(), scene.radius,
+        waterParts ? " (water plane found)" : "");
+    return true;
+}
+
+// --- 4x4 matrices (row-vector, Direct3D convention, no D3DX) ---------------
+
+static void MatrixIdentity(float m[16]) {
+    memset(m, 0, sizeof(float) * 16);
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+
+// Right-handed look-at, matching the engine's w = -z projection.
+static void MatrixLookAtRH(float m[16], const float eye[3], const float at[3],
+                           const float up[3]) {
+    float z[3] = { eye[0] - at[0], eye[1] - at[1], eye[2] - at[2] };
+    float len = sqrtf(z[0] * z[0] + z[1] * z[1] + z[2] * z[2]);
+    if (len < 1e-6f) { MatrixIdentity(m); return; }
+    for (float& v : z) v /= len;
+    float x[3] = { up[1] * z[2] - up[2] * z[1], up[2] * z[0] - up[0] * z[2],
+                   up[0] * z[1] - up[1] * z[0] };
+    len = sqrtf(x[0] * x[0] + x[1] * x[1] + x[2] * x[2]);
+    if (len < 1e-6f) { MatrixIdentity(m); return; }
+    for (float& v : x) v /= len;
+    const float y[3] = { z[1] * x[2] - z[2] * x[1], z[2] * x[0] - z[0] * x[2],
+                         z[0] * x[1] - z[1] * x[0] };
+    // Direct3D row-vector layout (the same memory layout D3DXMatrixLookAtRH
+    // produces): rows are the camera axes, the fourth row is the translation.
+    m[0] = x[0]; m[1] = y[0]; m[2] = z[0]; m[3] = 0.0f;
+    m[4] = x[1]; m[5] = y[1]; m[6] = z[1]; m[7] = 0.0f;
+    m[8] = x[2]; m[9] = y[2]; m[10] = z[2]; m[11] = 0.0f;
+    m[12] = -(x[0] * eye[0] + x[1] * eye[1] + x[2] * eye[2]);
+    m[13] = -(y[0] * eye[0] + y[1] * eye[1] + y[2] * eye[2]);
+    m[14] = -(z[0] * eye[0] + z[1] * eye[1] + z[2] * eye[2]);
+    m[15] = 1.0f;
+}
+
+static void MatrixPerspectiveRH(float m[16], float fovY, float aspect, float zn, float zf) {
+    const float s = 1.0f / tanf(fovY * 0.5f);
+    memset(m, 0, sizeof(float) * 16);
+    m[0] = s / aspect;
+    m[5] = s;
+    m[10] = zf / (zn - zf);
+    m[11] = -1.0f;
+    m[14] = (zn * zf) / (zn - zf);
+}
+
+static void MatrixMultiply(float out[16], const float a[16], const float b[16]) {
+    float r[16];
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            r[row * 4 + col] = a[row * 4 + 0] * b[0 * 4 + col] +
+                               a[row * 4 + 1] * b[1 * 4 + col] +
+                               a[row * 4 + 2] * b[2 * 4 + col] +
+                               a[row * 4 + 3] * b[3 * 4 + col];
+        }
+    }
+    memcpy(out, r, sizeof(r));
+}
+
+// The retail shop/dungeon camera: eye (-1, 13.001, 19), forward
+// (0, -0.5483, -0.8363), 45 degree vertical FOV (docs/STATE.md).
+static void ShopCamera(float view[16], float proj[16]) {
+    const float eye[3] = { -1.0f, 13.001f, 19.0f };
+    const float at[3] = { eye[0], eye[1] - 0.5483f, eye[2] - 0.8363f };
+    const float up[3] = { 0, 1, 0 };
+    MatrixLookAtRH(view, eye, at, up);
+    MatrixPerspectiveRH(proj, 45.0f * 3.14159265f / 180.0f, float(kWidth) / kHeight,
+                        0.2f, 600.0f);
+}
+
+// A framing camera for a stage that is not the shop (the dungeon).
+static void OrbitCamera(const Scene& scene, float view[16], float proj[16]) {
+    const float r = scene.radius;
+    const float eye[3] = { scene.center[0] + 0.18f * r,
+                           scene.center[1] + 1.05f * r,
+                           scene.center[2] + 1.45f * r };
+    const float at[3] = { scene.center[0], scene.center[1] - 0.10f * r,
+                          scene.center[2] };
+    const float up[3] = { 0, 1, 0 };
+    MatrixLookAtRH(view, eye, at, up);
+    MatrixPerspectiveRH(proj, 45.0f * 3.14159265f / 180.0f, float(kWidth) / kHeight,
+                        r * 0.02f, r * 40.0f);
+}
+
+static void DrawSceneMesh(IDirect3DDevice9* dev, const Scene& scene, bool skipWater,
+                          const float view[16], const float proj[16]) {
+    float world[16];
+    MatrixIdentity(world);
+    // The stage is fixed-function: the effect quad's pixel shader is still bound
+    // from the previous frame, and would otherwise shade the whole scene.
+    dev->SetPixelShader(nullptr);
+    dev->SetTexture(1, nullptr);
+    dev->SetTexture(2, nullptr);
+    for (DWORD stage = 1; stage <= 2; ++stage) {
+        dev->SetTextureStageState(stage, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetTextureStageState(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    }
+    dev->SetTransform(D3DTS_WORLD, (const D3DMATRIX*)world);
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetFVF(rec2::model::kVertexFvf);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    // The converted stages carry the retail winding. Which side is "front"
+    // decides whether the room reads as an interior or as a sealed box, so the
+    // mode is a command-line knob while we compare against the game.
+    dev->SetRenderState(D3DRS_CULLMODE, g_cullMode);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool blended = pass == 1;
+        SetBlend(dev, blended);
+        dev->SetRenderState(D3DRS_ZWRITEENABLE, blended ? FALSE : TRUE);
+        dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+        for (size_t i = 0; i < scene.parts.size(); ++i) {
+            const ScenePart& part = scene.parts[i];
+            if (!part.verts || (skipWater && part.water)) continue;
+            const rec2::model::Part& src = scene.mesh.parts[i];
+            const rec2::model::Material* mat = nullptr;
+            if (part.material >= 0 && size_t(part.material) < scene.mesh.materials.size())
+                mat = &scene.mesh.materials[size_t(part.material)];
+            const bool blendMat = mat && mat->blend;
+            if (blendMat != blended) continue;
+
+            IDirect3DTexture9* tex = nullptr;
+            if (part.material >= 0 && size_t(part.material) < scene.textures.size())
+                tex = scene.textures[size_t(part.material)];
+            dev->SetTexture(0, tex);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
+            dev->SetSamplerState(0, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP);
+            dev->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
+            dev->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+            dev->SetTextureStageState(0, D3DTSS_COLOROP,
+                                      tex ? D3DTOP_MODULATE : D3DTOP_SELECTARG1);
+            dev->SetTextureStageState(0, D3DTSS_ALPHAOP,
+                                      tex ? D3DTOP_SELECTARG1 : D3DTOP_SELECTARG1);
+            // Cut-out art (muntins, foliage, frames) relies on alpha test.
+            dev->SetRenderState(D3DRS_ALPHATESTENABLE, tex ? TRUE : FALSE);
+            dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+            dev->SetRenderState(D3DRS_ALPHAREF, 0x40);
+            if (!src.indices.empty()) {
+                dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, part.verts,
+                                            UINT(src.indices.size() / 3),
+                                            src.indices.data(), D3DFMT_INDEX32,
+                                            src.vertices.data(),
+                                            sizeof(rec2::model::Vertex));
+            }
+        }
+    }
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetTexture(0, nullptr);
+}
+
+// ---------------------------------------------------------------------------
 // Shaders
 // ---------------------------------------------------------------------------
 
@@ -497,15 +943,29 @@ struct App {
     IDirect3DTexture9* waterB = nullptr;
     IDirect3DTexture9* mask = nullptr;
     IDirect3DTexture9* floor = nullptr;
+    IDirect3DTexture9* pane = nullptr;   // retail window atlas (glass t2)
+    IDirect3DTexture9* chr = nullptr;    // character billboard
+    std::vector<IDirect3DTexture9*> umi; // live 30-frame water sequence
+
+    // Scene render target: the 3D backdrop, and the t0 stand-in for the
+    // in-game CopyRects snapshot.
+    IDirect3DTexture9* sceneRT = nullptr;
+    IDirect3DSurface9* sceneRTSurf = nullptr;
+    IDirect3DSurface9* sceneDepth = nullptr;
+    IDirect3DSurface9* backbuffer = nullptr;
+    bool sceneDrawn = false;
 
     int variant = kGlass;
-    Rect glass{ 600, 100, 880, 360 };
+    Rect glass{ 470, 120, 770, 400 };
     Rect floorRect{ 0, 380, 960, 540 };
     Rect waterRect{ 560, 400, 900, 520 };
 
     double time = 0.0;
     bool paused = false;
     bool maskOn = true;
+    bool sceneOn = true;   // 3D backdrop instead of the bitmap
+    bool chOn = true;      // draw the character billboard in the scene
+    bool orbitShop = false; // debug: frame the whole shop mesh
     int tintPreset = 0;
     float distortion = 0.035f;
     float reflection = 0.35f;
@@ -522,12 +982,82 @@ struct App {
 
 static App g_app;
 
+// Asset paths, filled from the command line (see --recette in main).
+static std::string g_scenePath, g_waterPath, g_charPath, g_panePath, g_sheetPath;
+
+static std::string JoinDir(const std::string& dir, const std::string& name) {
+    if (dir.empty()) return name;
+    const char last = dir.back();
+    return dir + (last == '\\' || last == '/' ? "" : "\\") + name;
+}
+
+// The retail shop window: bright warm panes, dark muntins, a soft inner
+// gradient. Used when the retail atlas is not on disk.
+static void MakePane(std::vector<uint32_t>& px, int w, int h) {
+    px.resize(size_t(w) * h);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const float u = float(x) / (w - 1), v = float(y) / (h - 1);
+            // Outer frame and muntins.
+            const bool frame = x < w / 12 || x > w - w / 12 || y < h / 16 || y > h - h / 16;
+            const bool muntinX = fabsf(u - 0.5f) < 0.018f;
+            const bool muntinY = fabsf(fmodf(v * 3.0f, 1.0f) - 0.5f) > 0.47f;
+            if (frame || muntinX || muntinY) {
+                const float grain = 0.9f + 0.1f * sinf(x * 0.3f + y * 0.17f);
+                px[size_t(y) * w + x] = PackBGRA(int(46 * grain), int(78 * grain),
+                                                 int(104 * grain));
+            } else {
+                // Warm white, brighter toward the pane centre.
+                const float dx = (u - 0.5f) * 2.0f, dy = (v - 0.5f) * 2.0f;
+                const float k = Clamp(1.0f - 0.10f * (dx * dx + dy * dy), 0, 1);
+                px[size_t(y) * w + x] = PackBGRA(int(238 * k), int(244 * k), int(250 * k));
+            }
+        }
+    }
+}
+
+// A soft standing silhouette, for judging pane distortion and floor reflections
+// when no character sheet is available.
+static void MakeChar(std::vector<uint32_t>& px, int w, int h) {
+    px.assign(size_t(w) * h, 0);
+    const float cx = w * 0.5f;
+    for (int y = 0; y < h; ++y) {
+        const float t = float(y) / (h - 1);            // 0 = head, 1 = feet
+        float halfW = 0;
+        if (t < 0.26f) halfW = 12.0f * sqrtf(Clamp(1.0f - powf((t - 0.13f) / 0.13f, 2), 0, 1));
+        else if (t < 0.55f) halfW = 14.0f;
+        else if (t < 0.9f) halfW = 11.0f;
+        else halfW = 13.0f;
+        for (int x = 0; x < w; ++x) {
+            if (fabsf(x - cx) <= halfW) {
+                const int r = int(120 + 60 * (1 - t)), g = int(70 + 30 * (1 - t)),
+                          b = int(50 + 30 * (1 - t));
+                px[size_t(y) * w + x] = PackBGRA(b, g, r, 255);
+            }
+        }
+    }
+}
+
+// The texture every overlay samples as the "frame behind it".
+static IDirect3DTexture9* BackdropTexture() {
+    if (g_app.sceneDrawn && g_app.sceneRT) return g_app.sceneRT;
+    return g_app.scene;
+}
+
+// Which stage the 3D backdrop draws: shop for glass/floor/tint, dungeon water
+// when that variant is active.
+static const Scene* ActiveScene() {
+    if (!g_app.sceneOn) return nullptr;
+    if (g_app.variant == kWater) return g_dungeon.loaded ? &g_dungeon : nullptr;
+    return g_shop.loaded ? &g_shop : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // Rendering
 // ---------------------------------------------------------------------------
 
-static void SetBlend(IDirect3DDevice9* dev, bool enabled, DWORD src = D3DBLEND_SRCALPHA,
-                     DWORD dst = D3DBLEND_INVSRCALPHA) {
+static void SetBlend(IDirect3DDevice9* dev, bool enabled, DWORD src,
+                     DWORD dst) {
     dev->SetRenderState(D3DRS_ALPHABLENDENABLE, enabled ? TRUE : FALSE);
     dev->SetRenderState(D3DRS_SRCBLEND, src);
     dev->SetRenderState(D3DRS_DESTBLEND, dst);
@@ -535,9 +1065,19 @@ static void SetBlend(IDirect3DDevice9* dev, bool enabled, DWORD src = D3DBLEND_S
 
 static void DrawBackdrop(IDirect3DDevice9* dev) {
     dev->SetPixelShader(nullptr);
-    SetTextureStage(dev, 0, g_app.scene, D3DTADDRESS_CLAMP);
-    dev->SetTexture(1, nullptr);
-    dev->SetTexture(2, nullptr);
+    dev->SetFVF(kFvf);
+    // A full-screen copy must not inherit culling, depth or blend from the
+    // effect that ran on the previous frame.
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ZENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    SetTextureStage(dev, 0, BackdropTexture(), D3DTADDRESS_CLAMP);
+    for (DWORD stage = 1; stage <= 2; ++stage) {
+        dev->SetTexture(stage, nullptr);
+        dev->SetTextureStageState(stage, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        dev->SetTextureStageState(stage, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    }
     dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
     dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
@@ -555,15 +1095,26 @@ static void DrawBackdrop(IDirect3DDevice9* dev) {
 
 static void DrawGlass(IDirect3DDevice9* dev) {
     dev->SetPixelShader(g_effects[kGlass].shader);
-    SetTextureStage(dev, 0, g_app.scene, D3DTADDRESS_CLAMP);
-    SetTextureStage(dev, 1, g_app.noise, D3DTADDRESS_WRAP);
-    SetTextureStage(dev, 2, g_app.env, D3DTADDRESS_CLAMP);
+    dev->SetFVF(kFvf);
+    // ps_1_4 samples the stage named by the destination register, so the
+    // ripple is bound to stage 2 (r2) and the pane to stage 3 (r3).
+    SetTextureStage(dev, 0, BackdropTexture(), D3DTADDRESS_CLAMP);
+    dev->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    dev->SetTexture(1, nullptr);
+    SetTextureStage(dev, 2, g_app.noise, D3DTADDRESS_WRAP);
+    SetTextureStage(dev, 3, g_app.pane, D3DTADDRESS_CLAMP);
     SetBlend(dev, true);
 
-    const float c0[4] = { float(g_app.time), g_app.distortion, 0.92f, 0.07f };
-    const float c1[4] = { 1.0f, g_app.maskOn ? 1.0f : 0.0f, float(kWidth) / kHeight, 0 };
+    // c0 = (time, distortion, alpha, pane brightness)
+    // c1 = (1, mask toggle, aspect, ripple bias)
+    // c2 = (pane tint, sheen, 0, 0)
+    const float c0[4] = { float(g_app.time), g_app.distortion, 0.92f,
+                          g_app.maskOn ? 0.16f : 0.06f };
+    const float c1[4] = { 1.0f, g_app.maskOn ? 1.0f : 0.0f, float(kWidth) / kHeight, 0.5f };
+    const float c2[4] = { 0.80f, 0.10f, 0.0f, 0.0f };
     dev->SetPixelShaderConstantF(0, c0, 1);
     dev->SetPixelShaderConstantF(1, c1, 1);
+    dev->SetPixelShaderConstantF(2, c2, 1);
 
     const Rect& r = g_app.glass;
     V v[4];
@@ -576,7 +1127,7 @@ static void DrawGlass(IDirect3DDevice9* dev) {
         v[i].v0 = y / kHeight;
         v[i].u1 = (x - r.x0) / 64.0f;       // tiling ripple
         v[i].v1 = (y - r.y0) / 64.0f;
-        v[i].u2 = (x - r.x0) / w;           // env
+        v[i].u2 = (x - r.x0) / w;           // retail pane atlas
         v[i].v2 = (y - r.y0) / h;
     }
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(V));
@@ -584,8 +1135,9 @@ static void DrawGlass(IDirect3DDevice9* dev) {
 
 static void DrawFloor(IDirect3DDevice9* dev) {
     dev->SetPixelShader(g_effects[kFloor].shader);
+    dev->SetFVF(kFvf);
     SetTextureStage(dev, 0, g_app.floor, D3DTADDRESS_WRAP);
-    SetTextureStage(dev, 1, g_app.scene, D3DTADDRESS_CLAMP);
+    SetTextureStage(dev, 1, BackdropTexture(), D3DTADDRESS_CLAMP);
     SetTextureStage(dev, 2, g_app.mask, D3DTADDRESS_WRAP);
     SetBlend(dev, false);
 
@@ -602,7 +1154,7 @@ static void DrawFloor(IDirect3DDevice9* dev) {
         v[i].u0 = (x - r.x0) / 160.0f;      // floor tiling
         v[i].v0 = (y - r.y0) / 160.0f;
         v[i].u1 = x / kWidth;               // mirrored frame
-        v[i].v1 = Clamp(2 * kHorizon * kHeight - y, 0, kHeight) / kHeight;
+        v[i].v1 = Clamp(2 * r.y0 - y, 0, kHeight) / kHeight;
         v[i].u2 = (x - r.x0) / 128.0f;      // mask
         v[i].v2 = (y - r.y0) / 128.0f;
     }
@@ -610,22 +1162,35 @@ static void DrawFloor(IDirect3DDevice9* dev) {
 }
 
 static void DrawWater(IDirect3DDevice9* dev) {
+    // With a dungeon loaded the water parts are shaded in the scene pass
+    // (DrawWaterParts); this is only the procedural stand-in.
+    if (g_dungeon.loaded) return;
     dev->SetPixelShader(g_effects[kWater].shader);
-    SetTextureStage(dev, 0, g_app.waterA, D3DTADDRESS_WRAP);
-    SetTextureStage(dev, 1, g_app.waterB, D3DTADDRESS_WRAP);
+    dev->SetFVF(kFvf);
+    // Retail drives the animation with the 30 waterfile frames; here they come
+    // from the packed sheet, and the two layers are frames a few steps apart.
+    IDirect3DTexture9* frameA = g_app.waterA;
+    IDirect3DTexture9* frameB = g_app.waterB;
+    if (!g_app.umi.empty()) {
+        const int n = int(g_app.umi.size());
+        const int base = int(g_app.time * 20.0) % n;
+        frameA = g_app.umi[size_t(base)];
+        frameB = g_app.umi[size_t((base + 7) % n)];
+    }
+    SetTextureStage(dev, 0, frameA, D3DTADDRESS_WRAP);
+    SetTextureStage(dev, 1, frameB, D3DTADDRESS_WRAP);
     SetTextureStage(dev, 2, g_app.env, D3DTADDRESS_WRAP);
     SetBlend(dev, true);
 
     const float t = float(g_app.time);
-    const float c0[4] = { 0.70f, 0, 0.55f, g_app.maskOn ? g_app.reflection : 0.0f };
+    const float c0[4] = { 0.80f, 0, 0.92f, g_app.maskOn ? g_app.reflection : 0.0f };
     dev->SetPixelShaderConstantF(0, c0, 1);
 
-    const Rect& r = g_app.waterRect;
+    const Rect r = g_app.waterRect;
     V v[4];
     QuadVerts(v, r);
-    const float uvs[4][2] = { { r.x0, r.y0 }, { r.x1, r.y0 }, { r.x0, r.y1 }, { r.x1, r.y1 } };
     for (int i = 0; i < 4; ++i) {
-        const float x = uvs[i][0], y = uvs[i][1];
+        const float x = v[i].x, y = v[i].y;
         v[i].u0 = (x - r.x0) / 190.0f + t * 0.020f;
         v[i].v0 = (y - r.y0) / 190.0f + t * 0.055f;
         v[i].u1 = (x - r.x0) / 150.0f - t * 0.033f;
@@ -638,7 +1203,8 @@ static void DrawWater(IDirect3DDevice9* dev) {
 
 static void DrawTint(IDirect3DDevice9* dev) {
     dev->SetPixelShader(g_effects[kTint].shader);
-    SetTextureStage(dev, 0, g_app.scene, D3DTADDRESS_CLAMP);
+    dev->SetFVF(kFvf);
+    SetTextureStage(dev, 0, BackdropTexture(), D3DTADDRESS_CLAMP);
     dev->SetTexture(1, nullptr);
     dev->SetTexture(2, nullptr);
     SetBlend(dev, false);
@@ -663,8 +1229,192 @@ static void DrawTint(IDirect3DDevice9* dev) {
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(V));
 }
 
+// ---------------------------------------------------------------------------
+// Scene target and the character stand-in
+// ---------------------------------------------------------------------------
+
+// One-line-per-part projection report, so the log says what a camera actually
+// looks at (useful when a stage has huge backdrop planes).
+static void LogSceneView(const Scene& scene, const char* tag, const float view[16],
+                         const float proj[16]) {
+    float vp[16];
+    MatrixMultiply(vp, view, proj);
+    Log("shaderlab: %s view (%zu parts)", tag, scene.parts.size());
+    for (size_t i = 0; i < scene.parts.size(); ++i) {
+        const ScenePart& part = scene.parts[i];
+        const rec2::model::Part& src = scene.mesh.parts[i];
+        bool any = false;
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        for (const rec2::model::Vertex& vert : src.vertices) {
+            const float cx = vert.x * vp[0] + vert.y * vp[4] + vert.z * vp[8] + vp[12];
+            const float cy = vert.x * vp[1] + vert.y * vp[5] + vert.z * vp[9] + vp[13];
+            const float cw = vert.x * vp[3] + vert.y * vp[7] + vert.z * vp[11] + vp[15];
+            if (cw <= 0.01f) continue;
+            const float sx = (cx / cw * 0.5f + 0.5f) * kWidth;
+            const float sy = (0.5f - cy / cw * 0.5f) * kHeight;
+            if (!any) { x0 = x1 = sx; y0 = y1 = sy; any = true; }
+            else { if (sx < x0) x0 = sx; if (sx > x1) x1 = sx;
+                   if (sy < y0) y0 = sy; if (sy > y1) y1 = sy; }
+        }
+        if (!any) continue;
+        const float w = std::min(x1, float(kWidth)) - std::max(x0, 0.0f);
+        const float h = std::min(y1, float(kHeight)) - std::max(y0, 0.0f);
+        if (w <= 0 || h <= 0) continue;
+        const char* name = part.material >= 0 &&
+                           size_t(part.material) < scene.mesh.materials.size()
+            ? scene.mesh.materials[size_t(part.material)].name.c_str() : "-";
+        if (w * h < 4000) continue;
+        Log("  %-26s %4dx%-4d at (%4.0f,%4.0f)%s", name, int(w), int(h), x0, y0,
+            part.water ? " water" : "");
+    }
+}
+
+static bool CreateSceneTarget() {
+    if (FAILED(g_app.dev->CreateTexture(kWidth, kHeight, 1, D3DUSAGE_RENDERTARGET,
+                                        D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                        &g_app.sceneRT, nullptr)) || !g_app.sceneRT) {
+        return false;
+    }
+    if (FAILED(g_app.sceneRT->GetSurfaceLevel(0, &g_app.sceneRTSurf)) || !g_app.sceneRTSurf)
+        return false;
+    if (FAILED(g_app.dev->CreateDepthStencilSurface(kWidth, kHeight, D3DFMT_D24S8,
+                                                    D3DMULTISAMPLE_NONE, 0, TRUE,
+                                                    &g_app.sceneDepth, nullptr)) ||
+        !g_app.sceneDepth) {
+        return false;
+    }
+    if (FAILED(g_app.dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &g_app.backbuffer)) ||
+        !g_app.backbuffer) {
+        return false;
+    }
+    return true;
+}
+
+// A camera-facing sprite, so the pane/floor effects are judged at person scale.
+// The quad is built from the view matrix's camera axes, which keeps it facing
+// the camera without a vertex shader.
+struct SpriteVert {
+    float x, y, z;
+    float u, v;
+};
+
+static void DrawCharacter(IDirect3DDevice9* dev, const float view[16],
+                          const float proj[16]) {
+    if (!g_app.chr) return;
+    const float right[3] = { view[0], view[4], view[8] };
+    const float up[3] = { view[1], view[5], view[9] };
+    const float center[3] = { 2.2f, 1.35f, 2.0f };  // on the shop floor
+    const float halfW = 1.35f, halfH = 1.35f;
+    SpriteVert v[4];
+    const float corners[4][2] = { { -1, 1 }, { 1, 1 }, { -1, -1 }, { 1, -1 } };
+    const float uv[4][2] = { { 0, 1 }, { 1, 1 }, { 0, 0 }, { 1, 0 } };
+    for (int i = 0; i < 4; ++i) {
+        v[i].x = center[0] + right[0] * corners[i][0] * halfW + up[0] * corners[i][1] * halfH;
+        v[i].y = center[1] + right[1] * corners[i][0] * halfW + up[1] * corners[i][1] * halfH;
+        v[i].z = center[2] + right[2] * corners[i][0] * halfW + up[2] * corners[i][1] * halfH;
+        v[i].u = uv[i][0];
+        v[i].v = uv[i][1];
+    }
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1);
+    dev->SetRenderState(D3DRS_LIGHTING, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+    dev->SetRenderState(D3DRS_ALPHAREF, 0x40);
+    SetBlend(dev, true);
+    dev->SetTexture(0, g_app.chr);
+    dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    dev->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(SpriteVert));
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    SetBlend(dev, false);
+}
+
+// The water parts drawn with the water shader and the live umi frames. The
+// converted .x water planes carry their own UVs, so the shader needs no
+// screen-space quad: this is the shape the in-game hook would shade.
+static void DrawWaterParts(IDirect3DDevice9* dev, const Scene& scene,
+                           const float view[16], const float proj[16]) {
+    if (!scene.loaded || !g_effects[kWater].shader) return;
+
+    IDirect3DTexture9* frameA = g_app.waterA;
+    IDirect3DTexture9* frameB = g_app.waterB;
+    if (!g_app.umi.empty()) {
+        const int n = int(g_app.umi.size());
+        const int base = int(g_app.time * 20.0) % n;
+        frameA = g_app.umi[size_t(base)];
+        frameB = g_app.umi[size_t((base + 7) % n)];
+    }
+    dev->SetPixelShader(g_effects[kWater].shader);
+    SetTextureStage(dev, 0, frameA, D3DTADDRESS_WRAP);
+    SetTextureStage(dev, 1, frameB, D3DTADDRESS_WRAP);
+    SetTextureStage(dev, 2, g_app.env, D3DTADDRESS_WRAP);
+    // c0 = (tint, unused, alpha, reflection)
+    const float c0[4] = { 0.85f, 0, 0.92f, g_app.maskOn ? 0.25f : 0.0f };
+    dev->SetPixelShaderConstantF(0, c0, 1);
+
+    dev->SetTransform(D3DTS_VIEW, (const D3DMATRIX*)view);
+    dev->SetTransform(D3DTS_PROJECTION, (const D3DMATRIX*)proj);
+    dev->SetFVF(rec2::model::kVertexFvf);
+    dev->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    dev->SetRenderState(D3DRS_ZENABLE, TRUE);
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    dev->SetRenderState(D3DRS_CULLMODE, g_cullMode);
+    SetBlend(dev, true);
+    for (size_t i = 0; i < scene.parts.size(); ++i) {
+        const ScenePart& part = scene.parts[i];
+        if (!part.water || !part.verts) continue;
+        const rec2::model::Part& src = scene.mesh.parts[i];
+        if (src.indices.empty()) continue;
+        dev->DrawIndexedPrimitiveUP(D3DPT_TRIANGLELIST, 0, part.verts,
+                                    UINT(src.indices.size() / 3),
+                                    src.indices.data(), D3DFMT_INDEX32,
+                                    src.vertices.data(),
+                                    sizeof(rec2::model::Vertex));
+    }
+    dev->SetRenderState(D3DRS_ZWRITEENABLE, TRUE);
+    SetBlend(dev, false);
+    dev->SetPixelShader(nullptr);
+}
+
+static void RenderSceneToTarget() {
+    g_app.sceneDrawn = false;
+    const Scene* scene = ActiveScene();
+    if (!scene || !g_app.sceneRTSurf || !g_app.sceneDepth) return;
+
+    IDirect3DDevice9* dev = g_app.dev;
+    // Target switches must happen outside a BeginScene/EndScene block: a switch
+    // inside one is dropped (silently leaving the old target bound), which made
+    // the overlays sample the target they were drawing into.
+    dev->SetRenderTarget(0, g_app.sceneRTSurf);
+    dev->SetDepthStencilSurface(g_app.sceneDepth);
+    dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER,
+               D3DCOLOR_XRGB(12, 15, 20), 1.0f, 0);
+    dev->BeginScene();
+
+    float view[16], proj[16];
+    if (g_app.variant == kWater || g_app.orbitShop) OrbitCamera(*scene, view, proj);
+    else ShopCamera(view, proj);
+    DrawSceneMesh(dev, *scene, g_app.variant == kWater, view, proj);
+    if (g_app.variant == kWater) DrawWaterParts(dev, *scene, view, proj);
+    if (g_app.chOn && g_app.variant != kWater) DrawCharacter(dev, view, proj);
+
+    dev->EndScene();
+    dev->SetRenderTarget(0, g_app.backbuffer);
+    dev->SetDepthStencilSurface(nullptr);
+    g_app.sceneDrawn = true;
+}
+
 static void RenderFrame() {
     IDirect3DDevice9* dev = g_app.dev;
+    RenderSceneToTarget();
     dev->Clear(0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB(12, 15, 20), 1.0f, 0);
     dev->BeginScene();
     if (g_app.variant < 0) {
@@ -772,9 +1522,13 @@ static void ResetRect() {
 static void UpdateTitle() {
     char title[256];
     const Effect& e = g_effects[g_app.variant];
+    const char* scene = !g_app.sceneOn ? "scene:off"
+                      : (g_app.variant == kWater ? (g_dungeon.loaded ? "dungeon" : "scene:-")
+                                                 : (g_shop.loaded ? "shop" : "scene:-"));
     snprintf(title, sizeof(title),
-             "ShaderLab - %s | %s | t=%.1f%s | dist=%.3f refl=%.2f | %s | %d fps",
-             kVariantName[g_app.variant], e.shader ? "ok" : "FALLBACK",
+             "ShaderLab - %s | %s | %s%s | t=%.1f%s | dist=%.3f refl=%.2f | %s | %d fps",
+             kVariantName[g_app.variant], e.shader ? "ok" : "FALLBACK", scene,
+             g_app.chOn ? " +char" : "",
              g_app.time, g_app.paused ? " (paused)" : "",
              g_app.distortion, g_app.reflection,
              g_app.variant == kTint ? (g_app.tintPreset == 0 ? "noon" :
@@ -797,6 +1551,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_app.paused = !g_app.paused;
         } else if (wp == 'M') {
             g_app.maskOn = !g_app.maskOn;
+        } else if (wp == 'B') {
+            g_app.sceneOn = !g_app.sceneOn;
+        } else if (wp == 'K') {
+            g_app.chOn = !g_app.chOn;
+        } else if (wp == 'O') {
+            g_app.orbitShop = !g_app.orbitShop;
         } else if (wp == 'N') {
             g_app.tintPreset = (g_app.tintPreset + 1) % 3;
         } else if (wp == 'R') {
@@ -908,6 +1668,69 @@ static bool CreateTextures() {
     MakeMask(px, 128, 128);    g_app.mask = MakeTexture(dev, 128, 128, px.data());
     MakeFloor(px, 256, 256);   g_app.floor = MakeTexture(dev, 256, 256, px.data());
 
+    // Retail pane atlas (the top-left window of shop_window.png), for the
+    // gradient/muntins the glass shader lays over the refracted frame.
+    Bitmap atlas;
+    if (DecodeImageFile(g_panePath, &atlas, nullptr)) {
+        // The retail atlas packs the big window top-left, the small window
+        // bottom-left and the curtains on the right; the big pane is the
+        // top-left quarter.
+        const int size = std::min(atlas.width, atlas.height) / 2;
+        Bitmap pane = CropBitmap(atlas, 0, 0, size, size);
+        g_app.pane = MakeTexture(dev, pane.width, pane.height, pane.pixels.data());
+        Log("shaderlab: pane atlas %s (%dx%d)", g_panePath.c_str(), atlas.width,
+            atlas.height);
+    } else {
+        MakePane(px, 256, 256);
+        g_app.pane = MakeTexture(dev, 256, 256, px.data());
+        Log("shaderlab: procedural pane");
+    }
+
+    // Character billboard: frame 0 of the idle strip, or a silhouette.
+    Bitmap chr;
+    if (DecodeImageFile(g_charPath, &chr, nullptr) && chr.height >= 32) {
+        const int cell = chr.height;
+        Bitmap frame = CropBitmap(chr, 0, 0, std::min(cell, chr.width), cell);
+        g_app.chr = MakeTexture(dev, frame.width, frame.height, frame.pixels.data());
+        Log("shaderlab: character %s (%dx%d)", g_charPath.c_str(), chr.width, chr.height);
+    } else {
+        MakeChar(px, 96, 96);
+        g_app.chr = MakeTexture(dev, 96, 96, px.data());
+        Log("shaderlab: procedural character");
+    }
+
+    // The retail water series, packed 6x5 (umi.sequence.json) - 30 live frames.
+    Bitmap sheet;
+    if (DecodeImageFile(g_sheetPath, &sheet, nullptr) && sheet.width >= 6 && sheet.height >= 5) {
+        const int cw = sheet.width / 6, ch = sheet.height / 5;
+        for (int f = 0; f < 30; ++f) {
+            Bitmap frame = CropBitmap(sheet, (f % 6) * cw, (f / 6) * ch, cw, ch);
+            if (IDirect3DTexture9* t = MakeTexture(dev, cw, ch, frame.pixels.data()))
+                g_app.umi.push_back(t);
+        }
+        Log("shaderlab: water sequence %s (%dx%d, %zu frames)", g_sheetPath.c_str(),
+            sheet.width, sheet.height, g_app.umi.size());
+    } else {
+        Log("shaderlab: no water sheet at %s (procedural water)", g_sheetPath.c_str());
+    }
+
+    // Real stages: shop for the interior effects, dungeon for the water plane.
+    if (!g_scenePath.empty()) LoadScene(dev, g_scenePath, g_shop, /*animeWater=*/false);
+    if (!g_waterPath.empty()) LoadScene(dev, g_waterPath, g_dungeon, /*animeWater=*/true);
+    if (!CreateSceneTarget()) Log("shaderlab: scene target unavailable");
+
+    if (g_shop.loaded) {
+        float view[16], proj[16];
+        if (g_app.orbitShop) OrbitCamera(g_shop, view, proj);
+        else ShopCamera(view, proj);
+        LogSceneView(g_shop, g_app.orbitShop ? "shop/orbit" : "shop/retail", view, proj);
+    }
+    if (g_dungeon.loaded) {
+        float view[16], proj[16];
+        OrbitCamera(g_dungeon, view, proj);
+        LogSceneView(g_dungeon, "dungeon/orbit", view, proj);
+    }
+
     return g_app.scene && g_app.noise && g_app.env && g_app.waterA && g_app.waterB &&
            g_app.mask && g_app.floor;
 }
@@ -918,11 +1741,25 @@ static void ReleaseAll() {
         e.shader = nullptr;
     }
     IDirect3DTexture9* texs[] = { g_app.scene, g_app.noise, g_app.env, g_app.waterA,
-                                  g_app.waterB, g_app.mask, g_app.floor };
+                                  g_app.waterB, g_app.mask, g_app.floor, g_app.pane,
+                                  g_app.chr };
     for (auto* t : texs)
         if (t) t->Release();
+    for (IDirect3DTexture9* t : g_app.umi)
+        if (t) t->Release();
+    g_app.umi.clear();
+    if (g_app.sceneRTSurf) g_app.sceneRTSurf->Release();
+    if (g_app.sceneDepth) g_app.sceneDepth->Release();
+    if (g_app.sceneRT) g_app.sceneRT->Release();
+    if (g_app.backbuffer) g_app.backbuffer->Release();
+    g_app.sceneRTSurf = nullptr;
+    g_app.sceneDepth = nullptr;
+    g_app.sceneRT = nullptr;
+    g_app.backbuffer = nullptr;
+    ReleaseScene(g_shop);
+    ReleaseScene(g_dungeon);
     g_app.scene = g_app.noise = g_app.env = g_app.waterA = g_app.waterB = g_app.mask =
-        g_app.floor = nullptr;
+        g_app.floor = g_app.pane = g_app.chr = nullptr;
     if (g_app.dev) g_app.dev->Release();
     if (g_app.d3d) g_app.d3d->Release();
     g_app.dev = nullptr;
@@ -936,12 +1773,53 @@ static void ReleaseAll() {
 int main(int argc, char** argv) {
     bool selftest = false;
     std::string outDir = ExeDir() + "shots";
+    std::string recetteDir;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--selftest") == 0) {
+        const char* a = argv[i];
+        const bool has = i + 1 < argc;
+        if (strcmp(a, "--selftest") == 0) {
             selftest = true;
-            if (i + 1 < argc && argv[i + 1][0] != '-') outDir = argv[++i];
+            if (has && argv[i + 1][0] != '-') outDir = argv[++i];
+        } else if (strcmp(a, "--recette") == 0 && has) {
+            recetteDir = argv[++i];
+        } else if (strcmp(a, "--scene") == 0 && has) {
+            g_scenePath = argv[++i];
+        } else if (strcmp(a, "--water") == 0 && has) {
+            g_waterPath = argv[++i];
+        } else if (strcmp(a, "--char") == 0 && has) {
+            g_charPath = argv[++i];
+        } else if (strcmp(a, "--pane") == 0 && has) {
+            g_panePath = argv[++i];
+        } else if (strcmp(a, "--sheet") == 0 && has) {
+            g_sheetPath = argv[++i];
+        } else if (strcmp(a, "--orbit") == 0) {
+            g_app.orbitShop = true;
+        } else if (strcmp(a, "--flipz") == 0) {
+            g_flipZ = true;
+        } else if (strcmp(a, "--cull") == 0 && has) {
+            const char* m = argv[++i];
+            g_cullMode = strcmp(m, "none") == 0 ? D3DCULL_NONE
+                       : strcmp(m, "cw") == 0   ? D3DCULL_CW
+                                                : D3DCULL_CCW;
         }
     }
+    if (!recetteDir.empty()) {
+        if (g_scenePath.empty())
+            g_scenePath = JoinDir(recetteDir, "mods\\xfile\\shop\\shop_1st.glb");
+        if (g_waterPath.empty())
+            g_waterPath = JoinDir(recetteDir, "mods\\xfile\\turibasi\\dun_turi03.glb");
+        if (g_charPath.empty())
+            g_charPath = JoinDir(recetteDir, "mods\\bmp\\chr\\chr00_idle_right.png");
+        if (g_panePath.empty())
+            g_panePath = JoinDir(recetteDir, "mods\\xfile\\shop\\shop_window.png");
+        if (g_sheetPath.empty())
+            g_sheetPath = JoinDir(recetteDir, "mods\\bmp\\umi\\umi_sheet.png");
+    }
+    if (g_scenePath.empty()) g_scenePath = JoinDir(ExeDir(), "scene.glb");
+    if (g_waterPath.empty()) g_waterPath = JoinDir(ExeDir(), "water.glb");
+    if (g_charPath.empty()) g_charPath = JoinDir(ExeDir(), "char.png");
+    if (g_panePath.empty()) g_panePath = JoinDir(ExeDir(), "pane.png");
+    if (g_sheetPath.empty()) g_sheetPath = JoinDir(ExeDir(), "umi_sheet.png");
 
     if (!LoadAssembler()) return 2;
 

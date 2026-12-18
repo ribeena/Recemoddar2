@@ -1,18 +1,23 @@
 ps_1_4
 ; Recemoddar2 shader lab - water, ps_1_4.
 ;
+; ps_1_4 selects the texture stage from the DESTINATION register index, not
+; from the coordinate source: `texld r2, t2` samples stage 2.
+;
 ; t0 = layer A UV (scrolled on the CPU in the lab; a VS with time constants
 ;      in-game)
 ; t1 = layer B UV (scrolled the other way)
 ; t2 = environment reflection UV
 ;
 ; c0 = (tint, unused, alpha, reflection strength)
+; Retail draws the caustic series additively over the static water plane, so
+; the lab blends with SRCALPHA/ONE.
 
-texld r0, t0          ; layer A
-texld r1, t1          ; layer B
-texld r3, t2          ; reflection
-add r2, r0, r1
-mul r2, r2, c0.x
-mul r3, r3, c0.w
-add r0, r2, r3
+texld r0, t0          ; layer A (stage 0)
+texld r1, t1          ; layer B (stage 1)
+texld r2, t2          ; reflection (stage 2)
+add r0, r0, r1
+mul r0, r0, c0.x
+mul r2, r2, c0.w
+add r0, r0, r2
 mov r0.a, c0.z

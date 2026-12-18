@@ -54,6 +54,11 @@ struct Material {
     // material called `*flooring` asks for the game's live floor texture, and
     // a material called `wood.bmp` asks for that texture by file name.
     int image = -1;
+    // glTF `alphaMode`: BLEND draws after the opaque pass without depth writes,
+    // MASK is cut out with alpha test.  The retail .x materials map onto the
+    // same split, so a converter can carry the distinction through.
+    bool blend = false;
+    bool mask = false;
 };
 
 struct Mesh {

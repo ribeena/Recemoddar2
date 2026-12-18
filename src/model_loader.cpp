@@ -389,6 +389,11 @@ void ParseMaterials(const JsonValue& root, const std::string& buffer, Mesh& mesh
                 mat.name = n->stringValue;
             }
             if (mat.name.empty()) mat.name = "material" + std::to_string(i);
+            if (const JsonValue* mode = Field(src, "alphaMode");
+                mode && mode->type == JsonValue::String) {
+                mat.blend = mode->stringValue == "BLEND";
+                mat.mask = mode->stringValue == "MASK";
+            }
             if (const JsonValue* pbr = Field(src, "pbrMetallicRoughness");
                 pbr && pbr->type == JsonValue::Object) {
                 if (const JsonValue* bt = Field(*pbr, "baseColorTexture");

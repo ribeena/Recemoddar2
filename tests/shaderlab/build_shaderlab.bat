@@ -18,7 +18,7 @@ call "%VSDIR%\VC\Auxiliary\Build\vcvars32.bat" >nul
 if errorlevel 1 exit /b 1
 
 pushd "%~dp0"
-cl /nologo /EHsc /O2 /std:c++17 shaderlab.cpp /Fe:shaderlab.exe d3d9.lib user32.lib gdi32.lib
+cl /nologo /EHsc /O2 /std:c++17 shaderlab.cpp ..\..\src\model_loader.cpp /I..\..\src /Fe:shaderlab.exe d3d9.lib user32.lib gdi32.lib ole32.lib windowscodecs.lib
 set "RC=%errorlevel%"
 popd
 exit /b %RC%

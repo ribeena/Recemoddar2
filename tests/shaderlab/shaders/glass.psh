@@ -1,27 +1,33 @@
 ps_1_4
 ; Recemoddar2 shader lab - glass / refraction, ps_1_4.
 ;
+; ps_1_4 selects the texture stage from the DESTINATION register index, not
+; from the coordinate source: `texld r2, t1` samples stage 2. Keep the binds
+; and the registers in agreement (DrawGlass binds backdrop=0, ripple=2,
+; pane=3).
+;
 ; t0 = screen UV of the quad (aligned with the frame behind it)
-; t1 = tiling ripple/noise UV
-; t2 = env/sphere UV
+; t1 = tiling ripple (RGB centred on 0.5, so it biases to a signed offset)
+; t2 = retail window pane: bright glass, dark muntins, warm inner gradient
 ;
-; c0 = (time, distortion, alpha, env strength)
-; c1 = (1.0, mask toggle, aspect, unused)
-;
-; ps_1_4 selects the sampled stage from the DESTINATION register of texld,
-; so the scene must be written to r0 (stage 0) and the env to r3 (stage 3).
-; The dependent read of the scene is the second-phase texld r0, r1.
-;
-; The engine-side version binds the CopyRects snapshot of the frame instead of
-; the backdrop texture.
+; c0 = (time, distortion, alpha, pane glow)
+; c1 = (1.0, mask toggle, aspect, ripple bias 0.5)
+; c2 = (pane tint, sheen, 0, 0)
 
-texld r0, t1          ; ripple normal (r=dx, g=dy) from stage 1
-texcrd r1.rgb, t0     ; screen UV
+texld r2, t1          ; ripple (register 2 -> stage 2)
+texcrd r1.rgb, t0     ; screen UV for the dependent scene read
 mov r1.a, c1.x        ; q = 1
-mad r1.rgb, r0, c0.y, r1
+sub r2.rgb, r2, c1.w  ; centre the ripple on zero
+mad r1.rgb, r2, c0.y, r1
+mul r4.rgb, r1, r1    ; diagonal sheen across the pane (pre-phase: slot limit)
+mul r4.rgb, r4, c2.y
 phase
-texld r0, r1          ; displaced scene sample (dependent read, stage 0)
-texld r3, t2          ; environment reflection (stage 2)
-mul r3, r3, c0.w
-add r0, r0, r3
+texld r0, r1          ; displaced scene sample (register 0 -> stage 0)
+texld r3, t2          ; retail pane (register 3 -> stage 3)
+mul r3.rgb, r3, c2.x  ; tint the pane down so it reads as glass, not a hole
+mul r0.rgb, r0, r3    ; frame lines and muntins cut into the view
+add r0.rgb, r0, r4
+mul r4.rgb, r3, r3    ; panes stay bright, frame lines fall away
+mul r4.rgb, r4, c0.w  ; pane glow (lit interior seen through the glass)
+add r0.rgb, r0, r4
 mov r0.a, c0.z
