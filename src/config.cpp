@@ -22,6 +22,24 @@ static std::wstring Trim(const std::wstring& s) {
     return s.substr(begin, end - begin);
 }
 
+// Comma/semicolon/space separated list, lower-cased and trimmed.
+static std::vector<std::wstring> SplitList(const std::wstring& text) {
+    std::vector<std::wstring> out;
+    std::wstring item;
+    for (wchar_t c : text + L" ") {
+        if (c == L',' || c == L';' || c == L' ' || c == L'\t' ||
+            c == L'\r' || c == L'\n') {
+            if (!item.empty()) {
+                out.push_back(ToLower(item));
+                item.clear();
+            }
+        } else {
+            item.push_back(c);
+        }
+    }
+    return out;
+}
+
 static std::string Narrow(const std::wstring& s) {
     if (s.empty()) return std::string();
     const int n = WideCharToMultiByte(CP_ACP, 0, s.c_str(), -1, nullptr, 0,
@@ -162,6 +180,11 @@ void LoadConfig(HMODULE self) {
     m.enable = readInt(L"Models", L"Enable", 0) != 0;
     m.overrideDir = readString(L"Models", L"OverrideDir", L"mods");
     m.missingSubsets = ToLower(readString(L"Models", L"MissingSubsets", L"skip"));
+    m.skipMaterials = SplitList(readString(L"Models", L"SkipMaterials", L""));
+    m.animateMaterials = SplitList(readString(L"Models", L"AnimateMaterials", L""));
+    m.animateSequence = ToLower(Trim(readString(L"Models", L"AnimateSequence", L"")));
+    m.animateFps = readInt(L"Models", L"AnimateFPS", 20);
+    if (m.animateFps < 1) m.animateFps = 1;
     m.indexMode = ToLower(readString(L"Models", L"IndexMode", L"primitive"));
     m.axis = ToLower(readString(L"Models", L"Axis", L"auto"));
     m.twoSided = readInt(L"Models", L"TwoSided", 0) != 0;

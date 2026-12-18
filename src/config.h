@@ -107,6 +107,31 @@ struct ModelsConfig {
     // a full replacement) or "original" (keep the retail subset).
     std::wstring missingSubsets = L"skip";
 
+    // Replacement materials never to draw, by (lower-case) material name.
+    // Comma/semicolon/space separated. The point is water: a converted .x
+    // carries its `mizu` plane, but the engine draws that surface itself with
+    // the animated `waterfile:` frames, so a replacement plane drawn with the
+    // static `water.bmp` hides the animation. `SkipMaterials=mizu` leaves the
+    // engine's animated water visible and lets the replacement contribute only
+    // the geometry around it.
+    std::vector<std::wstring> skipMaterials;
+
+    // Replacement materials to play as an animated texture sequence, by
+    // (lower-case) material name. The engine loads every frame of the stage's
+    // `waterfile:` series anyway; `AnimateMaterials=mizu` binds those live frames
+    // to the replacement's water plane, so the mod's own geometry animates even
+    // where the engine does not draw water. Skip wins when both list a name.
+    std::vector<std::wstring> animateMaterials;
+
+    // Asset-pattern substring of the sequence to animate from (e.g. `umi`).
+    // Empty uses the longest sequence currently loaded, which for a dungeon is
+    // the water series.
+    std::wstring animateSequence;
+
+    // Frames per second for animated materials. Retail's 30 water frames advance
+    // at roughly 20 fps, which is the default.
+    int animateFps = 20;
+
     // How a replacement part is matched to the retail DrawSubset index.
     //   primitive = the part order (one retail subset per .x material-list
     //               entry; this is the exporter's contract and the default)

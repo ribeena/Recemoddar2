@@ -156,7 +156,9 @@ struct LookupResult {
     int frame = -1;          // >= 0: index of the cell to crop from `file`
     int cols = 0;
     int rows = 0;
+    int frames = 0;          // sequence length (0 for a plain image)
     bool rowMajor = true;    // sequence cell order
+    std::string pattern;     // sequence asset pattern, e.g. "bmp/umi/umi_%05d"
 };
 std::unordered_map<std::string, LookupResult> g_lookup;  // game path -> source
 // Sequence manifests, discovered next to the requested asset. Keyed by the
@@ -172,6 +174,12 @@ struct SequenceRule {
 std::unordered_map<std::wstring, std::vector<SequenceRule>> g_seqRules;
 // Decoded sheets, so a 30-frame sequence decodes the sheet once, not 30 times.
 std::unordered_map<std::wstring, std::shared_ptr<Decoded>> g_seqSheets;
+// Live frame textures per sequence pattern. The engine creates all 30 water
+// textures when it loads the stage; recording them here lets a model material
+// (`[Models] AnimateMaterials`) show the same animation on replacement
+// geometry, which the engine does not draw itself. Entries are dropped with
+// their texture in DropOverride.
+std::unordered_map<std::string, std::vector<void*>> g_seqFrames;
 FilterClass g_boundClass = FilterClass::Other;  // class of stage-0 bound texture
 void* g_boundTexture = nullptr;  // final stage-0 texture (after shims/overrides)
 CRITICAL_SECTION g_cs;
@@ -698,7 +706,9 @@ bool MatchSequence(const std::string& stem, LookupResult& out) {
             out.frame = frame;
             out.cols = rule.cols;
             out.rows = rule.rows;
+            out.frames = rule.frames;
             out.rowMajor = rule.rowMajor;
+            out.pattern = rule.pattern;
             LeaveCriticalSection(&g_cs);
             return true;
         }
@@ -1000,6 +1010,11 @@ void DropOverride(void* originalTexture) {
         g_class.erase(originalTexture);
         g_paths.erase(it->second.texture);
         g_ours.erase(it->second.texture);
+        for (auto& entry : g_seqFrames) {
+            for (void*& frame : entry.second) {
+                if (frame == it->second.texture) frame = nullptr;
+            }
+        }
         ReleaseTexture(it->second.texture);
         g_map.erase(it);
         ++g_stats.released;
@@ -1116,6 +1131,13 @@ void ApplyOverride(const char* path, void* previous, void* original,
     g_ours.insert(ours);
     g_class[ours] = cls;
     g_paths[ours] = path;
+    if (source.frame >= 0 && !source.pattern.empty() && source.frames > 0) {
+        auto& frames = g_seqFrames[source.pattern];
+        if (frames.size() < static_cast<size_t>(source.frames)) {
+            frames.resize(static_cast<size_t>(source.frames), nullptr);
+        }
+        if (source.frame < source.frames) frames[source.frame] = ours;
+    }
     LeaveCriticalSection(&g_cs);
 
     ++g_stats.replaced;
@@ -1475,6 +1497,51 @@ bool IsReplacementTexture(void* texture) {
     const bool ours = g_ours.find(texture) != g_ours.end();
     LeaveCriticalSection(&g_cs);
     return ours;
+}
+
+namespace {
+
+std::string LowerAsciiHint(const wchar_t* hint) {
+    if (!hint || !*hint) return std::string();
+    std::string h = WideToAnsi(hint);
+    for (char& c : h) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return h;
+}
+
+}  // namespace
+
+int SequenceFrameCount(const wchar_t* hint) {
+    if (!g_csInit) return 0;
+    const std::string h = LowerAsciiHint(hint);
+    int best = 0;
+    EnterCriticalSection(&g_cs);
+    for (const auto& entry : g_seqFrames) {
+        if (!h.empty() && entry.first.find(h) == std::string::npos) continue;
+        const int count = static_cast<int>(entry.second.size());
+        if (count > best) best = count;
+    }
+    LeaveCriticalSection(&g_cs);
+    return best;
+}
+
+void* SequenceFrameTexture(const wchar_t* hint, int frame) {
+    if (!g_csInit || frame < 0) return nullptr;
+    const std::string h = LowerAsciiHint(hint);
+    void* out = nullptr;
+    EnterCriticalSection(&g_cs);
+    const std::vector<void*>* best = nullptr;
+    for (const auto& entry : g_seqFrames) {
+        if (!h.empty() && entry.first.find(h) == std::string::npos) continue;
+        if (!best || entry.second.size() > best->size()) best = &entry.second;
+    }
+    if (best && static_cast<size_t>(frame) < best->size()) {
+        void* texture = (*best)[static_cast<size_t>(frame)];
+        if (texture && g_ours.find(texture) != g_ours.end()) out = texture;
+    }
+    LeaveCriticalSection(&g_cs);
+    return out;
 }
 
 bool TextureSize(void* texture, int& width, int& height) {

@@ -168,6 +168,10 @@ int  g_toggleVk = 0;
 bool g_toggleDown = false;
 uint64_t g_loads = 0;
 uint64_t g_replacedDraws = 0;
+// Material names already reported as skipped, so the log says it once.
+std::unordered_set<std::string> g_skipLogged;
+// Material names already reported as animated.
+std::unordered_set<std::string> g_animLogged;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -225,6 +229,84 @@ bool IsGeneratedMaterialName(const std::string& name) {
     const std::string n = AsciiLower(name);
     return n.empty() || n.compare(0, 10, "material__") == 0
         || n == "xof_default" || n == "nohit" || n == "material";
+}
+
+// A material named in [Models] SkipMaterials is never drawn. The use case is
+// water: a converted .x carries the retail `mizu` plane, but the engine draws
+// that surface itself with the animated `waterfile:` frames, so a replacement
+// plane textured with the static `water.bmp` sits on top of the animation and
+// hides it. Skipping the replacement material leaves the engine's own water
+// visible and the replacement only contributes the geometry around it.
+//
+// `[Models] AnimateMaterials` is the other side of the same decision: when the
+// engine's water does not cover the replacement's layout, keeping the plane and
+// binding the live sequence frames to it makes the mod's own geometry animate.
+const std::string* PartMaterialName(const Replacement& rep, const Part& part) {
+    if (part.materialIndex < 0 ||
+        static_cast<size_t>(part.materialIndex) >= rep.mesh.materials.size()) {
+        return nullptr;
+    }
+    const std::string& name =
+        rep.mesh.materials[static_cast<size_t>(part.materialIndex)].name;
+    return name.empty() ? nullptr : &name;
+}
+
+bool MaterialInList(const Replacement& rep, const Part& part,
+                    const std::vector<std::wstring>& list) {
+    if (list.empty()) return false;
+    const std::string* name = PartMaterialName(rep, part);
+    if (!name) return false;
+    const std::wstring wide = Lower(AnsiToWide(name->c_str()));
+    for (const std::wstring& item : list) {
+        if (wide == item) return true;
+    }
+    return false;
+}
+
+bool MaterialSkipped(const Replacement& rep, const Part& part) {
+    if (!MaterialInList(rep, part, Cfg().models.skipMaterials)) return false;
+    const std::string* name = PartMaterialName(rep, part);
+    if (name) {
+        bool log = false;
+        EnterCriticalSection(&g_cs);
+        log = g_skipLogged.insert(AsciiLower(*name)).second;
+        LeaveCriticalSection(&g_cs);
+        if (log) LogAt(1, "models: skipping material %s", name->c_str());
+    }
+    return true;
+}
+
+// Animated material texture: the live frame for the current tick, or nullptr to
+// resolve the part normally. The sequence is discovered by the texture seam when
+// the engine loads the stage's frames (all 30 water images), so no manifest is
+// needed for retail art; an authored sheet works through the same sequence rule.
+void* AnimateMaterialTexture(const Replacement& rep, const Part& part) {
+    if (!MaterialInList(rep, part, Cfg().models.animateMaterials)) return nullptr;
+    if (MaterialInList(rep, part, Cfg().models.skipMaterials)) return nullptr;
+    const std::wstring& hint = Cfg().models.animateSequence;
+    const wchar_t* filter = hint.empty() ? nullptr : hint.c_str();
+
+    const int count = tex::SequenceFrameCount(filter);
+    if (count <= 0) return nullptr;
+    const int fps = Cfg().models.animateFps > 0 ? Cfg().models.animateFps : 20;
+    const int frame = static_cast<int>(
+        (static_cast<uint64_t>(GetTickCount()) * static_cast<uint64_t>(fps) / 1000) %
+        static_cast<uint64_t>(count));
+    void* texture = tex::SequenceFrameTexture(filter, frame);
+    if (!texture) return nullptr;
+
+    bool log = false;
+    const std::string* name = PartMaterialName(rep, part);
+    if (name) {
+        EnterCriticalSection(&g_cs);
+        log = g_animLogged.insert(AsciiLower(*name)).second;
+        LeaveCriticalSection(&g_cs);
+        if (log) {
+            LogAt(1, "models: material %s plays %d-frame sequence at %d fps",
+                  name->c_str(), count, fps);
+        }
+    }
+    return texture;
 }
 
 bool RoleMatchesPath(const std::string& path, const std::string& role) {
@@ -508,6 +590,9 @@ void* ChoosePartTexture(void* mesh, Replacement& rep, const Part& part,
                         bool extra, void* liveSubset) {
     if (part.materialIndex >= rep.mesh.materials.size()) return nullptr;
     const model::Material& mat = rep.mesh.materials[part.materialIndex];
+    // A material listed in [Models] AnimateMaterials plays the live texture
+    // sequence instead of its own static image (water on converted geometry).
+    if (void* animated = AnimateMaterialTexture(rep, part)) return animated;
     if (!mat.name.empty() && mat.name[0] == '*') {
         return ResolveStarTexture(mesh, mat.name);
     }
@@ -832,7 +917,8 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
     // Collect the replacement primitives that belong to this subset.
     bool any = false;
     for (size_t i = 0; i < rep->mesh.parts.size(); ++i) {
-        if (PartMatches(*rep, rep->mesh.parts[i], i, attribId)) {
+        if (PartMatches(*rep, rep->mesh.parts[i], i, attribId)
+            && !MaterialSkipped(*rep, rep->mesh.parts[i])) {
             any = true;
             break;
         }
@@ -860,6 +946,7 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
     for (size_t i = 0; i < rep->mesh.parts.size(); ++i) {
         const Part& part = rep->mesh.parts[i];
         if (!PartMatches(*rep, part, i, attribId)) continue;
+        if (MaterialSkipped(*rep, part)) continue;
         if (!EnsureGpuBuffers(device, *rep, i)) continue;
         DrawPart(device, rep->gpu[i], part,
                  ChoosePartTexture(self, *rep, part, /*extra=*/false,
@@ -874,6 +961,7 @@ HRESULT __stdcall Hook_DrawSubset(void* self, DWORD attribId) {
                 ? (i >= rep->subsetCount)
                 : (part.subsetIndex >= static_cast<int>(rep->subsetCount));
             if (!extra) continue;
+            if (MaterialSkipped(*rep, part)) continue;
             if (!EnsureGpuBuffers(device, *rep, i)) continue;
             DrawPart(device, rep->gpu[i], part,
                      ChoosePartTexture(self, *rep, part, /*extra=*/true,

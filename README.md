@@ -422,6 +422,22 @@ engine's models, collision or floor data.
 - **Partial assets:** subsets the replacement omits follow
   `[Models] MissingSubsets=skip|original` (skip = full replacement, original =
   draw the retail subset).
+- **Skipping or animating a material (`SkipMaterials`, `AnimateMaterials`):**
+  both take a comma-separated, case-insensitive list of material names.
+  Dungeon water is the case they exist for. A converted `.x` carries the retail
+  `mizu` plane; the engine animates that surface from the stage's
+  `waterfile:` series (`bmp/umi/umi_00000..29`), which a replacement plane
+  textured with the static `water.bmp` covers up.
+  - `SkipMaterials=mizu` never draws the replacement material. The engine's own
+    animated water shows, and the replacement contributes only the geometry
+    around it — right when the retail water footprint still matches the map.
+  - `AnimateMaterials=mizu` keeps the replacement plane and binds the engine's
+    **live water frames** to it, so the mod's own water geometry animates even
+    where the engine does not draw water. Frames come from the same numbered
+    series (retail art, or an authored `*.sequence.json` sheet);
+    `AnimateFPS` (default 20) sets the rate, and `AnimateSequence` (a
+    lower-case substring of the asset pattern, e.g. `umi`) picks the sequence
+    when more than one is loaded. `SkipMaterials` wins if a name is in both.
 - **Added geometry:** primitives past the retail subset count (a new object in
   Blender, or an explicit subset index that does not exist in the retail mesh)
   are drawn once, at the last retail subset, with their own material. Before

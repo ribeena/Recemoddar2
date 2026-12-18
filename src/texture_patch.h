@@ -77,6 +77,15 @@ bool DecodeImageFile(const std::wstring& path, int& width, int& height,
 // the screen; check before re-binding it later.
 bool IsLiveTexture(void* texture);
 
+// Animated texture sequences: the engine loads every frame of a numbered series
+// (dungeon water: bmp/umi/umi_00000..29). These expose the live frame textures
+// so a replacement model material can play the same animation, which the engine
+// only draws for its own water surfaces. `hint` is a lower-case substring of the
+// sequence's asset pattern (e.g. L"umi"); empty picks the longest sequence
+// currently loaded. `SequenceFrameCount` is 0 until the frames have been loaded.
+int SequenceFrameCount(const wchar_t* hint);
+void* SequenceFrameTexture(const wchar_t* hint, int frame);
+
 // Called once per presented frame; drives the leak sweep.
 void OnPresent();
 

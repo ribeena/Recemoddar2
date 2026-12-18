@@ -47,6 +47,9 @@ param(
     [int]$ModelDebug = 0,
     [string]$ModelToggle = "",
     [string]$MissingSubsets = "skip",
+    [string]$SkipMaterials = "",
+    [string]$AnimateMaterials = "",
+    [int]$AnimateFPS = 20,
     [string]$IndexMode = "primitive",
     [string]$Axis = "auto",
     [int]$TwoSided = 0,
@@ -274,6 +277,9 @@ MaxAnisotropy=$Aniso
 Enable=$Models
 OverrideDir=mods
 MissingSubsets=$MissingSubsets
+SkipMaterials=$SkipMaterials
+AnimateMaterials=$AnimateMaterials
+AnimateFPS=$AnimateFPS
 IndexMode=$IndexMode
 Axis=$Axis
 TwoSided=$TwoSided
@@ -699,3 +705,5 @@ if ($captureList.Count -gt 0) {
 }
 
 if (-not $sawFrames) { exit 1 }
+
+
