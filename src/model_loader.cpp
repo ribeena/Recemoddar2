@@ -389,6 +389,19 @@ void ParseMaterials(const JsonValue& root, const std::string& buffer, Mesh& mesh
                 mat.name = n->stringValue;
             }
             if (mat.name.empty()) mat.name = "material" + std::to_string(i);
+            // A `#tag` suffix names the effect the surface wants.  Split it off
+            // here so every name-based rule (SkipMaterials, AnimateMaterials)
+            // keeps seeing the base name.  A material name that is only a tag
+            // (`#glass`) keeps an empty base and is matched by tag alone.
+            const size_t hash = mat.name.find('#');
+            if (hash != std::string::npos) {
+                mat.tag = mat.name.substr(hash + 1);
+                mat.name.resize(hash);
+                const size_t first = mat.tag.find_first_not_of(" \t");
+                const size_t last = mat.tag.find_last_not_of(" \t");
+                mat.tag = first == std::string::npos ? std::string()
+                                                     : mat.tag.substr(first, last - first + 1);
+            }
             if (const JsonValue* mode = Field(src, "alphaMode");
                 mode && mode->type == JsonValue::String) {
                 mat.blend = mode->stringValue == "BLEND";

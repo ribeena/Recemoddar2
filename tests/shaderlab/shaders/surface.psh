@@ -1,0 +1,37 @@
+ps_1_4
+; Recemoddar2 shader lab - water surface (world-space waves, depth illusion).
+;
+; The pond plane carries the retail riverbed image; the animated umi frames
+; drive the wave refraction and the caustic sparkle, so the bed appears to
+; shift under moving water without needing a depth read.
+;
+; t0 = screen UV: the scene copy (bridge posts, shadows, what is behind)
+; t1 = world-space wave field (animated umi frame A, scrolled in world space)
+; t2 = caustic layer    (animated umi frame B, same world scroll)
+; t3 = bed art          (retail Material__159_0 / mizuyuka image)
+;
+; ps_1_4 picks the texture stage from the DESTINATION register, so the
+; dependent bed read below is r3 -> stage 3, the snapshot is r0 -> stage 0
+; and the caustics are r2 -> stage 2.
+;
+; c0 = (wave refraction strength, bed gain, scene reflection gain, sparkle)
+; c1 = (1.0, ripple bias 0.5, caustic strength, surface alpha)
+
+texld r1, t1             ; wave field (stage 1, world scroll)
+texcrd r3.rgb, t2        ; bed art UV
+mov r3.a, c1.x           ; q = 1 for the dependent read
+sub r1.rgb, r1, c1.y     ; centre the wave field on zero
+mad r3.rgb, r1, c0.x, r3 ; refract the bed sample by the wave slope
+mul r4.rgb, r1, r1       ; sparkle where the slope is steep
+mul r4.rgb, r4, c0.w
+phase
+texld r3, r3             ; refracted bed (stage 3)
+texld r0, t0             ; scene snapshot (stage 0, screen UV)
+texld r2, t1             ; caustics (stage 2)
+mul r0.rgb, r0, c0.z     ; scene behind the water
+mul r3.rgb, r3, c0.y     ; riverbed
+add r0.rgb, r0, r3
+mul r2.rgb, r2, c1.z     ; caustic light on the surface
+add r0.rgb, r0, r2
+add r0.rgb, r0, r4
+mov r0.a, c1.w

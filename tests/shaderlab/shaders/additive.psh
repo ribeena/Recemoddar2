@@ -1,0 +1,19 @@
+ps_1_4
+; Recemoddar2 shader lab - additive light (godrays, dust, caustic shimmer).
+;
+; t0 = art layer (light shaft / dust atlas, or caustic frame A)
+; t1 = second layer (caustic frame B; an unbound stage reads white)
+; c0 = (exposure, 0, 0, 0)
+; c1 = (tint r, tint g, tint b, alpha)
+; v0 = vertex colour: rgb tints, alpha fades along the shaft
+;
+; Retail draws these planes with SRCALPHA/ONE, so the output is a light
+; contribution rather than a surface.
+
+texld r0, t0
+texld r1, t1
+mul r0, r0, r1        ; two layers multiplied: rays over dust, A over B
+mul r0, r0, v0        ; vertex colour carries the fade to the floor
+mul r0.rgb, r0, c1    ; time-of-day tint
+mul r0.rgb, r0, c0.x  ; exposure
+mul r0.a, r0.a, c1.a

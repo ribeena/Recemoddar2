@@ -251,6 +251,30 @@ const std::string* PartMaterialName(const Replacement& rep, const Part& part) {
     return name.empty() ? nullptr : &name;
 }
 
+// The `#tag` an author put on the material, which is how a surface asks for a
+// shader (`shop_window#glass`).  The loader has already split it off the name,
+// so the exact-name rules above keep matching.
+const std::string* PartMaterialTag(const Replacement& rep, const Part& part) {
+    if (part.materialIndex < 0 ||
+        static_cast<size_t>(part.materialIndex) >= rep.mesh.materials.size()) {
+        return nullptr;
+    }
+    const std::string& tag =
+        rep.mesh.materials[static_cast<size_t>(part.materialIndex)].tag;
+    return tag.empty() ? nullptr : &tag;
+}
+
+// Tags the renderer will act on.  Everything else is reported once so a typo
+// in Blender does not look like a shader that silently never runs.
+bool KnownEffectTag(const std::string& tag) {
+    static const char* kTags[] = { "glass", "floor", "godray", "hidden",
+                                   "shimmer", "surface", "water" };
+    for (const char* known : kTags) {
+        if (AsciiLower(tag) == known) return true;
+    }
+    return false;
+}
+
 bool MaterialInList(const Replacement& rep, const Part& part,
                     const std::vector<std::wstring>& list) {
     if (list.empty()) return false;
@@ -1117,6 +1141,22 @@ int __cdecl Hook_Load3D(void* out, char* filename, int arg3) {
     LogAt(1, "models: %s -> %ls (%zu parts, %u retail subsets%s)",
           filename ? filename : "?", file.c_str(), rep->mesh.parts.size(),
           static_cast<unsigned>(subsetCount), usedZUp ? ", z-up axes" : "");
+
+    // Report `#tag` requests once per tag, so an unknown one is visible rather
+    // than looking like a shader that never fires.
+    std::unordered_set<std::string> seenTags;
+    for (const model::Part& part : rep->mesh.parts) {
+        const std::string* tag = PartMaterialTag(*rep, part);
+        if (!tag || !seenTags.insert(AsciiLower(*tag)).second) continue;
+        const std::string* name = PartMaterialName(*rep, part);
+        if (KnownEffectTag(*tag)) {
+            LogAt(1, "models: material %s asks for the %s effect",
+                  name ? name->c_str() : "?", tag->c_str());
+        } else {
+            LogAt(1, "models: material %s asks for unknown effect %s (ignored)",
+                  name ? name->c_str() : "?", tag->c_str());
+        }
+    }
 
     // Which primitive lands on which retail subset is the whole contract, and
     // a Blender round-trip can quietly change it (primitive order follows the

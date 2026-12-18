@@ -50,6 +50,11 @@ struct Image {
 
 struct Material {
     std::string name;
+    // Authoring tag: `shop_window#glass`.  The suffix after `#` asks the
+    // runtime for the `glass` effect; `name` keeps the base name so exact-name
+    // rules (SkipMaterials, AnimateMaterials) still match.  Empty when the
+    // material has no tag.
+    std::string tag;
     // Index into Mesh::images, or -1.  The name is the authoring channel: a
     // material called `*flooring` asks for the game's live floor texture, and
     // a material called `wood.bmp` asks for that texture by file name.
