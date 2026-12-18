@@ -991,6 +991,20 @@ static std::string JoinDir(const std::string& dir, const std::string& name) {
     return dir + (last == '\\' || last == '/' ? "" : "\\") + name;
 }
 
+static bool FileExists(const std::string& path) {
+    const DWORD attrs = GetFileAttributesA(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// `--recette` may point at the folder that holds `mods\`, or at `mods\` itself.
+static std::string AssetUnder(const std::string& root, const std::string& rel) {
+    const std::string withMods = JoinDir(root, "mods\\" + rel);
+    if (FileExists(withMods)) return withMods;
+    const std::string plain = JoinDir(root, rel);
+    if (FileExists(plain)) return plain;
+    return withMods;  // report the canonical location in the log
+}
+
 // The retail shop window: bright warm panes, dark muntins, a soft inner
 // gradient. Used when the retail atlas is not on disk.
 static void MakePane(std::vector<uint32_t>& px, int w, int h) {
@@ -1805,15 +1819,15 @@ int main(int argc, char** argv) {
     }
     if (!recetteDir.empty()) {
         if (g_scenePath.empty())
-            g_scenePath = JoinDir(recetteDir, "mods\\xfile\\shop\\shop_1st.glb");
+            g_scenePath = AssetUnder(recetteDir, "xfile\\shop\\shop_1st.glb");
         if (g_waterPath.empty())
-            g_waterPath = JoinDir(recetteDir, "mods\\xfile\\turibasi\\dun_turi03.glb");
+            g_waterPath = AssetUnder(recetteDir, "xfile\\turibasi\\dun_turi03.glb");
         if (g_charPath.empty())
-            g_charPath = JoinDir(recetteDir, "mods\\bmp\\chr\\chr00_idle_right.png");
+            g_charPath = AssetUnder(recetteDir, "bmp\\chr\\chr00_idle_right.png");
         if (g_panePath.empty())
-            g_panePath = JoinDir(recetteDir, "mods\\xfile\\shop\\shop_window.png");
+            g_panePath = AssetUnder(recetteDir, "xfile\\shop\\shop_window.png");
         if (g_sheetPath.empty())
-            g_sheetPath = JoinDir(recetteDir, "mods\\bmp\\umi\\umi_sheet.png");
+            g_sheetPath = AssetUnder(recetteDir, "bmp\\umi\\umi_sheet.png");
     }
     if (g_scenePath.empty()) g_scenePath = JoinDir(ExeDir(), "scene.glb");
     if (g_waterPath.empty()) g_waterPath = JoinDir(ExeDir(), "water.glb");
