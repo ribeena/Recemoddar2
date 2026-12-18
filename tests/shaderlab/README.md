@@ -56,6 +56,8 @@ Scene diagnostics:
   `(0, -0.5483, -0.8363)`, 45° vertical FOV).
 * `--shot glass|floor|water|tint` renders one variant (30 steps of animation),
   writes `shot_<variant>.bmp` and exits.
+* `--tod noon|dusk|night` picks the time-of-day preset (tint, godray strength
+  and lamp glow).
 * `--cull none|cw|ccw` overrides the cull mode. The converted stages are
   **CCW-front**, so the interior is what the camera sees with `cw` (D3D's
   `D3DCULL_CW` culls clockwise triangles, keeping the inverted winding).

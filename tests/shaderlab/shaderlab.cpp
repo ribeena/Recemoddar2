@@ -1886,6 +1886,18 @@ static void DrawSceneEffects(IDirect3DDevice9* dev, const Scene& scene,
                 SetTextureStage(dev, 3, paneAtlas || !art ? g_app.pane : art,
                                 paneAtlas || !art ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
                 dev->SetTexture(1, nullptr);
+                // Lamps are lit by time of day: dim by day, glowing warm at
+                // dusk and bright at night.  Window and jar glass keep the
+                // fixed pane/mask glow.
+                const bool lamp = NameMatches(part.node, "Box114") ||
+                                  NameMatches(part.node, "Box119");
+                float glow = g_app.maskOn ? 0.16f : 0.06f;
+                if (lamp) {
+                    glow = g_app.tintPreset == 2 ? 0.62f :
+                           g_app.tintPreset == 1 ? 0.36f : 0.10f;
+                }
+                const float c0[4] = { t, g_app.distortion, 0.92f, glow };
+                dev->SetPixelShaderConstantF(0, c0, 1);
             } else if (role == kRoleFloor) {
                 SetTextureStage(dev, 0, art ? art : g_app.floor, D3DTADDRESS_WRAP);
                 SetTextureStage(dev, 1, g_app.sceneCopy, D3DTADDRESS_CLAMP);
@@ -2428,6 +2440,11 @@ int main(int argc, char** argv) {
                                &camAt[0], &camAt[1], &camAt[2]) == 3;
         } else if (strcmp(a, "--shot") == 0 && has) {
             shotVariant = argv[++i];
+        } else if (strcmp(a, "--tod") == 0 && has) {
+            const char* v = argv[++i];
+            if (strcmp(v, "dusk") == 0) g_app.tintPreset = 1;
+            else if (strcmp(v, "night") == 0) g_app.tintPreset = 2;
+            else g_app.tintPreset = 0;
         } else if (strcmp(a, "--flipz") == 0) {
             g_flipZ = true;
         } else if (strcmp(a, "--cull") == 0 && has) {
